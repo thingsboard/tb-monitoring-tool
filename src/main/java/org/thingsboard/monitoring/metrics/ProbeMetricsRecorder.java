@@ -51,6 +51,7 @@ public class ProbeMetricsRecorder {
     public static final String ACTION_SUBSCRIBE = "subscribe";
 
     private final MeterRegistry meterRegistry;
+    private final OtlpDirtyMetrics dirtyMetrics;
     private final boolean enabled;
     private final String domain;
     private final String label;
@@ -81,12 +82,14 @@ public class ProbeMetricsRecorder {
     private final Set<Tags> freshThisCycle = ConcurrentHashMap.newKeySet();
 
     public ProbeMetricsRecorder(MeterRegistry meterRegistry,
+                                 OtlpDirtyMetrics dirtyMetrics,
                                  ProbeMetricsProperties metricsProperties,
                                  @Value("${monitoring.domain}") String domain,
                                  @Value("${monitoring.rest.base_url}") String restBaseUrl,
                                  @Value("${monitoring.ws.base_url}") String wsBaseUrl,
                                  @Value("${monitoring.label:}") String label) {
         this.meterRegistry = meterRegistry;
+        this.dirtyMetrics = dirtyMetrics;
         this.enabled = metricsProperties.getOtlp().isEnabled() || metricsProperties.getPrometheus().isEnabled();
         this.domain = domain;
         this.label = label;
@@ -317,6 +320,9 @@ public class ProbeMetricsRecorder {
                     .register(meterRegistry);
             return new RegisteredGauge(gauge, ref);
         }).value().set(value);
+        // marks it for the next OTLP export regardless of whether the value actually changed - a
+        // real probe result must go out at least once, even a repeated "still healthy"
+        dirtyMetrics.markDirty(metricName, tags);
     }
 
     private void removeGauge(String metricName, Tags tags) {

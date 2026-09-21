@@ -66,7 +66,7 @@ public class ProbeMetricsRecorderTest {
 
     private ProbeMetricsRecorder recorder(boolean otlpEnabled) {
         boolean prometheusEnabled = false;
-        return new ProbeMetricsRecorder(registry, metricsProperties(otlpEnabled, prometheusEnabled), "acme.example.com",
+        return new ProbeMetricsRecorder(registry, new OtlpDirtyMetrics(), metricsProperties(otlpEnabled, prometheusEnabled), "acme.example.com",
                 "https://acme.example.com", "wss://acme.example.com", "acme-cluster-1");
     }
 
@@ -452,7 +452,7 @@ public class ProbeMetricsRecorderTest {
     public void disabled_invalidWsBaseUrl_doesNotThrowAtConstruction() {
         boolean otlpEnabled = false;
         boolean prometheusEnabled = false;
-        ProbeMetricsRecorder recorder = new ProbeMetricsRecorder(registry, metricsProperties(otlpEnabled, prometheusEnabled), "acme.example.com",
+        ProbeMetricsRecorder recorder = new ProbeMetricsRecorder(registry, new OtlpDirtyMetrics(), metricsProperties(otlpEnabled, prometheusEnabled), "acme.example.com",
                 "https://acme.example.com", "not a valid uri", "acme-cluster-1");
         recorder.recordProbe(MonitoredServiceKey.WS, true);
         assertThat(registry.getMeters()).isEmpty();
@@ -463,7 +463,7 @@ public class ProbeMetricsRecorderTest {
         // otlpEnabled=true so this recorder is "enabled" and would normally resolve wsEndpoint eagerly
         boolean otlpEnabled = true;
         boolean prometheusEnabled = false;
-        ProbeMetricsRecorder recorder = new ProbeMetricsRecorder(registry, metricsProperties(otlpEnabled, prometheusEnabled), "acme.example.com",
+        ProbeMetricsRecorder recorder = new ProbeMetricsRecorder(registry, new OtlpDirtyMetrics(), metricsProperties(otlpEnabled, prometheusEnabled), "acme.example.com",
                 "https://acme.example.com", "not a valid uri", "acme-cluster-1");
 
         recorder.recordProbe(MonitoredServiceKey.WS, true);
@@ -475,7 +475,7 @@ public class ProbeMetricsRecorderTest {
     public void enabled_invalidRestBaseUrl_doesNotThrowAtConstruction_loginProbeSkipped() {
         boolean otlpEnabled = true;
         boolean prometheusEnabled = false;
-        ProbeMetricsRecorder recorder = new ProbeMetricsRecorder(registry, metricsProperties(otlpEnabled, prometheusEnabled), "acme.example.com",
+        ProbeMetricsRecorder recorder = new ProbeMetricsRecorder(registry, new OtlpDirtyMetrics(), metricsProperties(otlpEnabled, prometheusEnabled), "acme.example.com",
                 "not a valid uri", "wss://acme.example.com", "acme-cluster-1");
 
         recorder.recordProbe(MonitoredServiceKey.LOGIN, true);
@@ -499,7 +499,7 @@ public class ProbeMetricsRecorderTest {
         // becomes an empty string tag rather than omitting the label tag entirely
         boolean otlpEnabled = true;
         boolean prometheusEnabled = false;
-        ProbeMetricsRecorder recorder = new ProbeMetricsRecorder(registry, metricsProperties(otlpEnabled, prometheusEnabled), "acme.example.com",
+        ProbeMetricsRecorder recorder = new ProbeMetricsRecorder(registry, new OtlpDirtyMetrics(), metricsProperties(otlpEnabled, prometheusEnabled), "acme.example.com",
                 "https://acme.example.com", "wss://acme.example.com", "");
         recorder.recordProbe(transportInfo(TransportType.MQTT, "tcp://acme.example.com:1883"), true);
 
@@ -512,7 +512,7 @@ public class ProbeMetricsRecorderTest {
         SimpleMeterRegistry spyRegistry = spy(new SimpleMeterRegistry());
         boolean otlpEnabled = true;
         boolean prometheusEnabled = false;
-        ProbeMetricsRecorder recorder = new ProbeMetricsRecorder(spyRegistry, metricsProperties(otlpEnabled, prometheusEnabled), "acme.example.com",
+        ProbeMetricsRecorder recorder = new ProbeMetricsRecorder(spyRegistry, new OtlpDirtyMetrics(), metricsProperties(otlpEnabled, prometheusEnabled), "acme.example.com",
                 "https://acme.example.com", "wss://acme.example.com", "acme-cluster-1");
 
         recorder.removeAcceptedProbe(transportInfo(TransportType.MQTT, "tcp://acme.example.com:1883"), ProbeMetricsRecorder.Removal.PERMANENT);

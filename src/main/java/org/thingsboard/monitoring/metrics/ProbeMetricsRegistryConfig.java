@@ -48,10 +48,8 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -68,13 +66,14 @@ public class ProbeMetricsRegistryConfig {
     private ExecutorService prometheusExecutor;
 
     @Bean
-    public MeterRegistry probeMeterRegistry(ProbeMetricsProperties metricsProperties, MonitoringReporter reporter) throws IOException {
+    public MeterRegistry probeMeterRegistry(ProbeMetricsProperties metricsProperties, MonitoringReporter reporter,
+                                             OtlpDirtyMetrics dirtyMetrics) throws IOException {
         ProbeMetricsProperties.Otlp otlp = metricsProperties.getOtlp();
         ProbeMetricsProperties.Prometheus prometheus = metricsProperties.getPrometheus();
         CompositeMeterRegistry composite = new CompositeMeterRegistry();
         try {
             if (otlp.isEnabled()) {
-                composite.add(createOtlpRegistry(otlp.getEndpoint(), otlp.getStepMs(), otlp.isAlertingEnabled(), reporter));
+                composite.add(createOtlpRegistry(otlp.getEndpoint(), otlp.getStepMs(), otlp.isAlertingEnabled(), reporter, dirtyMetrics));
                 log.info("Probe metrics: OTLP export enabled, pushing to {}", otlp.getEndpoint());
             }
             if (prometheus.isEnabled()) {
@@ -90,7 +89,8 @@ public class ProbeMetricsRegistryConfig {
         return composite;
     }
 
-    private OtlpMeterRegistry createOtlpRegistry(String endpoint, long stepMs, boolean alertingEnabled, MonitoringReporter reporter) {
+    private OtlpMeterRegistry createOtlpRegistry(String endpoint, long stepMs, boolean alertingEnabled, MonitoringReporter reporter,
+                                                  OtlpDirtyMetrics dirtyMetrics) {
         OtlpConfig otlpConfig = new OtlpConfig() {
             @Override
             public String get(String key) {
@@ -114,21 +114,24 @@ public class ProbeMetricsRegistryConfig {
                 return attributes;
             }
         };
-        OtlpMetricsSender sender = dedupingSender(new OtlpHttpMetricsSender(new HttpUrlConnectionSender()));
+        OtlpMetricsSender sender = dedupingSender(new OtlpHttpMetricsSender(new HttpUrlConnectionSender()), dirtyMetrics);
         if (alertingEnabled) {
             sender = withAlerting(sender, reporter);
         }
         return OtlpMeterRegistry.builder(otlpConfig).clock(Clock.SYSTEM).metricsSender(sender).build();
     }
 
-    // OtlpMeterRegistry re-exports every gauge on every step_ms tick regardless of change - strips
-    // data points unchanged since the last successful send, but still always calls the delegate so
-    // withAlerting's OTLP-pipe health check keeps testing connectivity even when nothing changed.
-    private static OtlpMetricsSender dedupingSender(OtlpMetricsSender delegate) {
-        Map<List<String>, Double> lastSentValues = new ConcurrentHashMap<>();
+    // OtlpMeterRegistry re-exports every gauge on every step_ms tick regardless of whether a real
+    // probe wrote a fresh value since the last tick. Strips data points ProbeMetricsRecorder hasn't
+    // marked dirty since the last successful send, so a step_ms shorter than a probe's own cadence
+    // sends each real result exactly once - not on every tick, but not deduped away either (a
+    // repeated "still healthy" must still go out, since the statuspage this feeds expects a point per
+    // check, not per tick). Always still calls the delegate even with nothing dirty, so
+    // withAlerting's OTLP-pipe health check keeps testing connectivity.
+    private static OtlpMetricsSender dedupingSender(OtlpMetricsSender delegate, OtlpDirtyMetrics dirtyMetrics) {
         return request -> {
             ExportMetricsServiceRequest original = ExportMetricsServiceRequest.parseFrom(request.getMetricsData());
-            Map<List<String>, Double> pending = new LinkedHashMap<>();
+            List<List<String>> included = new ArrayList<>();
             ExportMetricsServiceRequest.Builder filtered = ExportMetricsServiceRequest.newBuilder();
             for (ResourceMetrics rm : original.getResourceMetricsList()) {
                 ResourceMetrics.Builder rmBuilder = rm.toBuilder().clearScopeMetrics();
@@ -139,17 +142,16 @@ public class ProbeMetricsRegistryConfig {
                             smBuilder.addMetrics(metric); // this app only emits gauges, but don't silently drop other types
                             continue;
                         }
-                        List<NumberDataPoint> changed = new ArrayList<>();
+                        List<NumberDataPoint> fresh = new ArrayList<>();
                         for (NumberDataPoint point : metric.getGauge().getDataPointsList()) {
                             List<String> key = dataPointKey(metric.getName(), point);
-                            double value = point.getAsDouble();
-                            if (!Double.valueOf(value).equals(lastSentValues.get(key))) {
-                                changed.add(point);
-                                pending.put(key, value);
+                            if (dirtyMetrics.isDirty(key)) {
+                                fresh.add(point);
+                                included.add(key);
                             }
                         }
-                        if (!changed.isEmpty()) {
-                            smBuilder.addMetrics(metric.toBuilder().setGauge(Gauge.newBuilder().addAllDataPoints(changed)));
+                        if (!fresh.isEmpty()) {
+                            smBuilder.addMetrics(metric.toBuilder().setGauge(Gauge.newBuilder().addAllDataPoints(fresh)));
                         }
                     }
                     rmBuilder.addScopeMetrics(smBuilder);
@@ -160,9 +162,9 @@ public class ProbeMetricsRegistryConfig {
                     .address(request.getAddress())
                     .headers(request.getHeaders())
                     .build());
-            // only recorded once the send above returned without throwing - a failed push must not be
+            // only cleared once the send above returned without throwing - a failed push must not be
             // remembered as delivered, or the value would never be retried on a later tick
-            lastSentValues.putAll(pending);
+            included.forEach(dirtyMetrics::clear);
         };
     }
 
