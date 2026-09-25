@@ -49,8 +49,10 @@ monitoring:
     # REST request timeout in milliseconds
     request_timeout_ms: '${REST_REQUEST_TIMEOUT_MS:5000}'
   ws:
-    # WebSocket url, wss://DOMAIN by default. Requires server ~3.6.2+ (uses the /api/ws GENERAL
-    # endpoint with message-based AuthCmd auth, no fallback to the old ?token= endpoint)
+    # WebSocket url, wss://DOMAIN by default. BREAKING: requires server ~3.6.2+ for ALL auth_mode
+    # values, not just API_KEY - uses the /api/ws GENERAL endpoint with message-based AuthCmd auth
+    # unconditionally, no fallback to the old ?token= endpoint. Upgrading tb-monitoring against an
+    # older server breaks WS checks even if you never touch auth_mode.
     base_url: '${WS_BASE_URL:wss://${monitoring.domain}}'
     # WebSocket request timeout
     request_timeout_ms: '${WS_REQUEST_TIMEOUT_MS:3000}'
