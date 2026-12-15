@@ -31,6 +31,8 @@ import org.thingsboard.server.common.data.device.credentials.lwm2m.LwM2MDeviceCr
 import org.thingsboard.server.common.data.device.credentials.lwm2m.PSKClientCredential;
 import org.thingsboard.server.common.data.security.DeviceCredentials;
 
+import java.util.HexFormat;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.leshan.core.LwM2mId.SECURITY;
 import static org.mockito.Mockito.mock;
@@ -79,6 +81,7 @@ public class Lwm2mTransportHealthCheckerTest {
             Security security = (Security) ((ObjectEnabler) client.getLeshanClient().getObjectTree().getObjectEnabler(SECURITY)).getInstance(0);
             assertThat(((LwM2mResource) security.read(null, 2).getContent()).getValue()).isEqualTo(0L); // security mode: PSK
             assertThat(((LwM2mResource) security.read(null, 3).getContent()).getValue()).isEqualTo("endpoint1".getBytes());
+            assertThat(((LwM2mResource) security.read(null, 5).getContent()).getValue()).isEqualTo(HexFormat.of().parseHex("00112233445566778899aabbccddeeff"));
         } finally {
             checker.destroyClient();
         }

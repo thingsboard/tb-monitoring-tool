@@ -51,6 +51,7 @@ import java.math.BigInteger;
 import java.net.DatagramSocket;
 import java.net.InetSocketAddress;
 import java.nio.file.Path;
+import java.security.GeneralSecurityException;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
@@ -134,6 +135,18 @@ public class CoapTransportHealthCheckerTest {
         assertThat(ReflectionTestUtils.getField(checker, "coapClient")).isNotNull();
     }
 
+    // e.g. a PKCS12 truststore made by openssl without -jdktrust: Java loads zero trusted entries from it
+    @Test
+    void coaps_initClientFailsAndKeepsNoClient_whenTruststoreIsEmpty() throws Exception {
+        trustOnly();
+        checker = checker("coaps://localhost:5684", 3000);
+
+        assertThatThrownBy(checker::initClient)
+                .isInstanceOf(GeneralSecurityException.class)
+                .hasMessage("JVM truststore has no trusted certificates");
+        assertThat(ReflectionTestUtils.getField(checker, "coapClient")).isNull();
+    }
+
     @Test
     void noResponse_failsWithTimeoutAndResetsClient() throws Exception {
         int unusedPort;
@@ -206,10 +219,12 @@ public class CoapTransportHealthCheckerTest {
         return server.getEndpoints().get(0).getAddress().getPort();
     }
 
-    private void trustOnly(X509Certificate cert) throws Exception {
+    private void trustOnly(X509Certificate... certs) throws Exception {
         KeyStore trustStore = KeyStore.getInstance("PKCS12");
         trustStore.load(null, null);
-        trustStore.setCertificateEntry("server", cert);
+        for (int i = 0; i < certs.length; i++) {
+            trustStore.setCertificateEntry("cert" + i, certs[i]);
+        }
         Path file = tempDir.resolve("truststore.p12");
         try (FileOutputStream out = new FileOutputStream(file.toFile())) {
             trustStore.store(out, "changeit".toCharArray());

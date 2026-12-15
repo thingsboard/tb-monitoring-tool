@@ -68,11 +68,12 @@ public class CoapTransportHealthChecker extends TransportHealthChecker<CoapTrans
         if (coapClient == null) {
             String accessToken = target.getDevice().getCredentials().getCredentialsId();
             String uri = target.getBaseUrl() + "/api/v1/" + accessToken + "/telemetry";
-            coapClient = new CoapClient(uri);
+            CoapClient client = new CoapClient(uri);
             if (CoAP.COAP_SECURE_URI_SCHEME.equalsIgnoreCase(URI.create(uri).getScheme())) {
-                coapClient.setEndpoint(createDtlsEndpoint());
+                client.setEndpoint(createDtlsEndpoint());
             }
-            coapClient.setTimeout((long) config.getRequestTimeoutMs());
+            client.setTimeout((long) config.getRequestTimeoutMs());
+            coapClient = client;
             log.debug("Initialized CoAP client for URI {}", uri);
         }
     }
@@ -124,6 +125,10 @@ public class CoapTransportHealthChecker extends TransportHealthChecker<CoapTrans
         TrustManagerFactory trustManagerFactory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
         trustManagerFactory.init((KeyStore) null);
         X509Certificate[] trustedCertificates = ((X509TrustManager) trustManagerFactory.getTrustManagers()[0]).getAcceptedIssuers();
+        // Scandium treats an empty list as trust-all
+        if (trustedCertificates.length == 0) {
+            throw new GeneralSecurityException("JVM truststore has no trusted certificates");
+        }
         DtlsConnectorConfig dtlsConfig = DtlsConnectorConfig.builder(configuration)
                 .setAdvancedCertificateVerifier(StaticNewAdvancedCertificateVerifier.builder()
                         .setTrustedCertificates(trustedCertificates)
