@@ -209,6 +209,10 @@ monitoring:
       enabled: '${INCIDENT_ENABLED:false}'
       # Incident resolution timeout in seconds
       resolution_timeout_s: '${INCIDENT_RESOLUTION_TIMEOUT_S:90}'
+      # Re-post a still-ongoing incident as a new channel message every N seconds so it doesn't get
+      # buried under other messages (0 = disabled). Further alerts go to the new message's thread;
+      # duration still counts from the original start
+      repost_interval_s: '${INCIDENT_REPOST_INTERVAL_S:0}'
       # Tag @channel in incident messages
       tag_channel: '${INCIDENT_TAG_CHANNEL:false}'
     slack:
