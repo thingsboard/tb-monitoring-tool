@@ -21,7 +21,10 @@ import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestTemplate;
 
 import java.net.InetSocketAddress;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 // Verifies the read timeout passed to build() is actually wired into the returned RestTemplate,
@@ -49,6 +52,31 @@ class RestTemplateUtilsTest {
 
             assertThatThrownBy(() -> restTemplate.getForObject(url, String.class))
                     .isInstanceOf(ResourceAccessException.class);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    // the JDK server keeps connections alive, so a reused connection would show up as the same client port
+    @Test
+    void opensNewConnectionPerRequest() throws Exception {
+        List<Integer> clientPorts = new CopyOnWriteArrayList<>();
+        HttpServer server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
+        server.createContext("/", exchange -> {
+            clientPorts.add(exchange.getRemoteAddress().getPort());
+            exchange.getRequestBody().readAllBytes();
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        server.start();
+        try {
+            String url = "http://localhost:" + server.getAddress().getPort() + "/";
+            RestTemplate restTemplate = RestTemplateUtils.build(2000);
+
+            restTemplate.postForObject(url, "{}", String.class);
+            restTemplate.postForObject(url, "{}", String.class);
+
+            assertThat(clientPorts).hasSize(2).doesNotHaveDuplicates();
         } finally {
             server.stop(0);
         }

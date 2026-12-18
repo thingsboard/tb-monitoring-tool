@@ -22,11 +22,14 @@ import org.bouncycastle.asn1.x509.GeneralNames;
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
+import org.eclipse.californium.core.CoapClient;
 import org.eclipse.californium.core.CoapResource;
 import org.eclipse.californium.core.CoapServer;
 import org.eclipse.californium.core.coap.CoAP;
+import org.eclipse.californium.core.config.CoapConfig;
 import org.eclipse.californium.core.network.CoapEndpoint;
 import org.eclipse.californium.core.server.resources.CoapExchange;
+import org.eclipse.californium.elements.AddressEndpointContext;
 import org.eclipse.californium.elements.config.CertificateAuthenticationMode;
 import org.eclipse.californium.elements.config.Configuration;
 import org.eclipse.californium.scandium.DTLSConnector;
@@ -95,6 +98,43 @@ public class CoapTransportHealthCheckerTest {
         checker = checker("coaps://localhost:" + serverPort(), 3000);
 
         checker.initClient();
+        checker.sendTestPayload("{\"testData\":\"1\"}");
+
+        assertThat(receivedPayload).isEqualTo("{\"testData\":\"1\"}");
+    }
+
+    // the destination context is cleared before each request - the DTLS session must still carry over
+    @Test
+    void coaps_postsTwiceOverDtls() throws Exception {
+        trustOnly(startDtlsServer("SHA256withECDSA", "localhost"));
+        checker = checker("coaps://localhost:" + serverPort(), 3000);
+
+        checker.initClient();
+        checker.sendTestPayload("{\"testData\":\"1\"}");
+        checker.sendTestPayload("{\"testData\":\"2\"}");
+
+        assertThat(receivedPayload).isEqualTo("{\"testData\":\"2\"}");
+    }
+
+    // CoapClient pins requests to the first responder's address - a domain target must follow DNS instead
+    @Test
+    void coap_resolvesUriPerRequest_insteadOfReusingPinnedAddress() throws Exception {
+        CoapConfig.register();
+        // plain coap uses Californium's standard config, which otherwise writes Californium3.properties to the working dir
+        Configuration.createStandardWithoutFile();
+        server = new CoapServer();
+        server.addEndpoint(new CoapEndpoint.Builder().setInetSocketAddress(new InetSocketAddress("127.0.0.1", 0)).build());
+        server.add(telemetryResource());
+        server.start();
+        checker = checker("coap://localhost:" + serverPort(), 2000);
+        checker.initClient();
+        int unusedPort;
+        try (DatagramSocket socket = new DatagramSocket(0)) {
+            unusedPort = socket.getLocalPort();
+        }
+        ((CoapClient) ReflectionTestUtils.getField(checker, "coapClient"))
+                .setDestinationContext(new AddressEndpointContext(new InetSocketAddress("127.0.0.1", unusedPort)));
+
         checker.sendTestPayload("{\"testData\":\"1\"}");
 
         assertThat(receivedPayload).isEqualTo("{\"testData\":\"1\"}");
@@ -194,15 +234,19 @@ public class CoapTransportHealthCheckerTest {
                 .build();
         server = new CoapServer(configuration);
         server.addEndpoint(new CoapEndpoint.Builder().setConfiguration(configuration).setConnector(new DTLSConnector(dtlsConfig)).build());
-        server.add(new CoapResource("api").add(new CoapResource("v1").add(new CoapResource(TOKEN).add(new CoapResource("telemetry") {
+        server.add(telemetryResource());
+        server.start();
+        return cert;
+    }
+
+    private CoapResource telemetryResource() {
+        return new CoapResource("api").add(new CoapResource("v1").add(new CoapResource(TOKEN).add(new CoapResource("telemetry") {
             @Override
             public void handlePOST(CoapExchange exchange) {
                 receivedPayload = exchange.getRequestText();
                 exchange.respond(CoAP.ResponseCode.CREATED);
             }
-        }))));
-        server.start();
-        return cert;
+        })));
     }
 
     private static X509Certificate selfSignedCert(KeyPair keyPair, String signatureAlgorithm, String dnsName) throws Exception {
