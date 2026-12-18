@@ -58,6 +58,8 @@ public class CoapIntegrationHealthChecker extends IntegrationHealthChecker<CoapI
 
     @Override
     protected void sendTestPayload(String payload) throws Exception {
+        // CoapClient otherwise pins every request to the address of the first response, never re-resolving DNS
+        coapClient.setDestinationContext(null);
         CoapResponse response = coapClient.post(payload, MediaTypeRegistry.APPLICATION_JSON);
         if (response == null || response.getCode().codeClass != CoAP.CodeClass.SUCCESS_RESPONSE.value) {
             throw new IOException("CoAP client didn't receive a success response from the server");

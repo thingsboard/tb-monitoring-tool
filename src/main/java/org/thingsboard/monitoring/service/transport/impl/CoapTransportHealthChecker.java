@@ -80,6 +80,8 @@ public class CoapTransportHealthChecker extends TransportHealthChecker<CoapTrans
 
     @Override
     protected void sendTestPayload(String payload) throws Exception {
+        // CoapClient otherwise pins every request to the address of the first response, never re-resolving DNS
+        coapClient.setDestinationContext(null);
         CoapResponse response = coapClient.post(payload, MediaTypeRegistry.APPLICATION_JSON);
         if (response == null) {
             // start over next time - a DTLS session the server lost (restart, NAT rebinding) never recovers on its own
