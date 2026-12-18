@@ -219,6 +219,15 @@ class IncidentManagerTest {
     }
 
     @Test
+    void repostSkippedWhileWaitingToAutoResolve() {
+        manager.sendAlert("CoAP failure", List.of(AffectedService.failing("CoAP", 1)));
+        manager.sendAlert("CoAP is OK", List.of(AffectedService.recovered("CoAP")));
+        manager.repostIncident();
+
+        assertThat(transport.incidents).hasSize(1);
+    }
+
+    @Test
     void repostRunsOnScheduleUntilResolved() throws Exception {
         manager.shutdown();
         transport = new RecordingTransport();
@@ -227,11 +236,12 @@ class IncidentManagerTest {
         manager.sendAlert("CoAP failure", List.of(AffectedService.failing("CoAP", 1)));
         Thread.sleep(1500);
         manager.resolveIncident();
-        int postsAtResolve = transport.incidents.size();
-        Thread.sleep(1200);
+        assertThat(transport.incidents).hasSize(2);
 
-        assertThat(postsAtResolve).isEqualTo(2);
-        assertThat(transport.incidents).hasSize(postsAtResolve);
+        // An uncancelled timer from the first incident would repost this one ~0.5s in, before its own 1s tick.
+        manager.sendAlert("WS failure", List.of(AffectedService.failing("WS Connect", 1)));
+        Thread.sleep(700);
+        assertThat(transport.incidents).hasSize(3);
     }
 
     private static class RecordingTransport implements IncidentTransport {

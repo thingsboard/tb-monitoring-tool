@@ -221,7 +221,8 @@ public class IncidentManager {
     // Re-posts the header as a new channel message so a long incident doesn't get buried. Only the
     // latest thread id is kept; the old header is finalized once and then forgotten.
     synchronized void repostIncident() {
-        if (activeIncidentThreadId == null) {
+        // Nothing failing means the incident is only waiting to auto-resolve; a fresh alarm header would be noise.
+        if (activeIncidentThreadId == null || failingServices.isEmpty()) {
             return;
         }
         String oldThreadId = activeIncidentThreadId;
