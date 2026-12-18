@@ -26,4 +26,6 @@ LOGBACK_FILE="$CONF_DIR/logback.xml"
 LOGGING_OPT=""
 [ -f "$LOGBACK_FILE" ] && LOGGING_OPT="-Dlogging.config=$LOGBACK_FILE"
 
-exec java $JAVA_OPTS $LOGGING_OPT -jar /app/tb-monitoring.jar
+# Without -OmitStackTraceInFastThrow the JIT eventually throws recurring NPEs etc. with no message or
+# stack trace, leaving failure alerts with nothing to go on. Before $JAVA_OPTS so it can still be overridden.
+exec java -XX:-OmitStackTraceInFastThrow $JAVA_OPTS $LOGGING_OPT -jar /app/tb-monitoring.jar

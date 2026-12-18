@@ -16,6 +16,7 @@
 package org.thingsboard.monitoring.data.notification;
 
 import org.junit.jupiter.api.Test;
+import org.thingsboard.monitoring.data.ServiceFailureException;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -78,6 +79,15 @@ class ServiceFailureNotificationTest {
     @Test
     void linkifyHandlesNull() {
         assertThat(ServiceFailureNotification.linkifyRequestUrl(null)).isNull();
+    }
+
+    // e.g. an NPE the JVM throws without a message once its call site is JIT-compiled
+    @Test
+    void textNamesRootCauseClassWhenNoExceptionInChainHasMessage() {
+        ServiceFailureException error = new ServiceFailureException("CoAP", new NullPointerException());
+
+        assertThat(new ServiceFailureNotification("CoAP", error, 1).getText())
+                .isEqualTo("CoAP - Failure: NullPointerException (number of subsequent failures: 1)");
     }
 
     @Test
