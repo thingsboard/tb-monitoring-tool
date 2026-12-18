@@ -27,8 +27,13 @@ import org.thingsboard.monitoring.metrics.ProbeMetricsRecorder;
 import org.thingsboard.monitoring.service.MonitoringReporter;
 import org.thingsboard.monitoring.util.TbStopWatch;
 
+import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -100,6 +105,43 @@ class WsClientFactoryTest {
         }
 
         verify(reporter).reportLatency(eq("wsConnect"), anyLong());
+    }
+
+    @Test
+    void createClient_timeout_abortsTheAttempt() throws Exception {
+        try (ServerSocket silentServer = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            ReflectionTestUtils.setField(factory, "baseUrl", "ws://localhost:" + silentServer.getLocalPort());
+            ReflectionTestUtils.setField(factory, "requestTimeoutMs", 300);
+
+            assertThatThrownBy(() -> factory.createClient("test-token"))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessage("Failed to establish WS session within 300 ms");
+
+            // a leaked attempt would keep this connection open and could still complete the handshake later
+            try (Socket accepted = silentServer.accept()) {
+                accepted.setSoTimeout(2000);
+                accepted.getInputStream().readAllBytes();
+            }
+        }
+    }
+
+    @Test
+    void createClient_rejectedHandshake_reportsTheReason() throws Exception {
+        try (ServerSocket rejectingServer = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            Thread.ofVirtual().start(() -> {
+                try (Socket accepted = rejectingServer.accept()) {
+                    accepted.getOutputStream().write("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".getBytes());
+                    accepted.getInputStream().readAllBytes();
+                } catch (IOException ignored) {
+                }
+            });
+            ReflectionTestUtils.setField(factory, "baseUrl", "ws://localhost:" + rejectingServer.getLocalPort());
+
+            assertThatThrownBy(() -> factory.createClient("test-token"))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageStartingWith("Failed to establish WS session: ")
+                    .hasMessageContaining("401");
+        }
     }
 
     private static void assertClientConnected(WsClient client) {

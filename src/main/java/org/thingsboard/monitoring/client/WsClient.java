@@ -20,6 +20,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.RandomUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.java_websocket.client.WebSocketClient;
+import org.java_websocket.framing.CloseFrame;
 import org.java_websocket.handshake.ServerHandshake;
 import org.thingsboard.common.util.JacksonUtil;
 import org.thingsboard.monitoring.data.cmd.CmdsWrapper;
@@ -34,6 +35,8 @@ import org.thingsboard.server.common.data.query.EntityKeyType;
 import org.thingsboard.server.common.data.query.EntityListFilter;
 
 import javax.net.ssl.SSLParameters;
+import java.io.IOException;
+import java.net.Socket;
 import java.net.URI;
 import java.nio.channels.NotYetConnectedException;
 import java.util.ArrayList;
@@ -58,6 +61,7 @@ public class WsClient extends WebSocketClient implements AutoCloseable {
     private final Lock updateLock = new ReentrantLock();
 
     private final long requestTimeoutMs;
+    private volatile String closeReason;
 
     public WsClient(URI serverUri, long requestTimeoutMs) {
         super(serverUri);
@@ -90,13 +94,34 @@ public class WsClient extends WebSocketClient implements AutoCloseable {
     }
 
     @Override
-    public void onClose(int i, String s, boolean b) {
+    public void onClose(int code, String reason, boolean remote) {
+        closeReason = StringUtils.isEmpty(reason) ? "code " + code : reason;
         log.debug("WebSocket client is closed");
     }
 
     @Override
     public void onError(Exception e) {
+        // after abort(), the background connect attempt failing on its closed socket isn't a new error
+        if (isClosed()) {
+            log.debug("WebSocket client error after close:", e);
+            return;
+        }
         log.error("WebSocket client error:", e);
+    }
+
+    // null until closed - a failed connectBlocking() with no close reason timed out
+    public String getCloseReason() {
+        return closeReason;
+    }
+
+    // connectBlocking() leaves a timed-out attempt running in the background, and it can still open a
+    // session later that nothing ever closes - closing the socket stops both connect and handshake
+    public void abort() throws IOException {
+        closeConnection(CloseFrame.NEVER_CONNECTED, "aborted");
+        Socket socket = getSocket();
+        if (socket != null) {
+            socket.close();
+        }
     }
 
     public void registerWaitForUpdates(int count) {

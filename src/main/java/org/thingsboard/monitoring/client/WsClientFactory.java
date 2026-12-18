@@ -53,7 +53,11 @@ public class WsClientFactory {
         }
         boolean connected = wsClient.connectBlocking(requestTimeoutMs, TimeUnit.MILLISECONDS);
         if (!connected) {
-            throw new IllegalStateException("Failed to establish WS session");
+            String closeReason = wsClient.getCloseReason();
+            wsClient.abort();
+            throw new IllegalStateException(closeReason == null
+                    ? "Failed to establish WS session within " + requestTimeoutMs + " ms"
+                    : "Failed to establish WS session: " + closeReason);
         }
         // TbStopWatch.getTime() stops/resets internally, so it can only be called once here -
         // reuse the same value for both the latency report and the probe metric
