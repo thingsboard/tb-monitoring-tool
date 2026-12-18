@@ -55,6 +55,8 @@ public class CoapTransportHealthChecker extends TransportHealthChecker<CoapTrans
         SystemConfig.register();
         CoapConfig.register();
         DtlsConfig.register();
+        // otherwise the first plain coap:// request writes Californium3.properties to the working dir (WARN if read-only)
+        Configuration.createStandardWithoutFile();
     }
 
     private CoapClient coapClient;

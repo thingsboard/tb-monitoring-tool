@@ -20,6 +20,8 @@ import org.eclipse.californium.core.CoapClient;
 import org.eclipse.californium.core.CoapResponse;
 import org.eclipse.californium.core.coap.CoAP;
 import org.eclipse.californium.core.coap.MediaTypeRegistry;
+import org.eclipse.californium.core.config.CoapConfig;
+import org.eclipse.californium.elements.config.Configuration;
 import org.eclipse.californium.elements.config.SystemConfig;
 import org.springframework.beans.factory.config.ConfigurableBeanFactory;
 import org.springframework.context.annotation.Scope;
@@ -38,6 +40,9 @@ public class CoapIntegrationHealthChecker extends IntegrationHealthChecker<CoapI
 
     static {
         SystemConfig.register();
+        CoapConfig.register();
+        // otherwise the first plain coap:// request writes Californium3.properties to the working dir (WARN if read-only)
+        Configuration.createStandardWithoutFile();
     }
 
     private CoapClient coapClient;

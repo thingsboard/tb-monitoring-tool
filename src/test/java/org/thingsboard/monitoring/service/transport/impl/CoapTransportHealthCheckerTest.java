@@ -121,7 +121,7 @@ public class CoapTransportHealthCheckerTest {
     void coap_resolvesUriPerRequest_insteadOfReusingPinnedAddress() throws Exception {
         CoapConfig.register();
         // plain coap uses Californium's standard config, which otherwise writes Californium3.properties to the working dir
-        Configuration.setStandard(Configuration.createStandardWithoutFile());
+        Configuration.createStandardWithoutFile();
         server = new CoapServer();
         server.addEndpoint(new CoapEndpoint.Builder().setInetSocketAddress(new InetSocketAddress("127.0.0.1", 0)).build());
         server.add(telemetryResource());
