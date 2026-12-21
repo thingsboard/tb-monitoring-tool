@@ -464,8 +464,11 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
     }
 
     private static ServiceFailureException fallbackFailure(Object serviceKey, Exception apiKeyFailure, Exception jwtFailure) {
-        return new ServiceFailureException(serviceKey, "WS auth with the API key failed (" + apiKeyFailure.getMessage()
-                + "), then the JWT fallback failed (" + jwtFailure.getMessage() + ")");
+        ServiceFailureException failure = new ServiceFailureException(serviceKey, "WS auth with the API key failed ("
+                + apiKeyFailure.getMessage() + "), then the JWT fallback failed (" + jwtFailure.getMessage() + ")");
+        failure.initCause(jwtFailure);
+        failure.addSuppressed(apiKeyFailure);
+        return failure;
     }
 
     private WsSession connectAndSubscribe(AuthCmd authCmd) {

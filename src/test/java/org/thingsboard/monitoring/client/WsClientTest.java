@@ -98,6 +98,25 @@ class WsClientTest {
         assertThat(JacksonUtil.fromString(json, CmdsWrapper.class).getAuthCmd().getApiKey()).isEqualTo("my-api-key");
     }
 
+    // real socket tests below - a mocked send() can't catch a wrong frame ordering or a
+    // serialization shape that only breaks against an actual peer
+
+    private WsClient connectRealClient() throws Exception {
+        return connectRealClient(2000);
+    }
+
+    private WsClient connectRealClient(int requestTimeoutMs) throws Exception {
+        server = new RecordingWsServer();
+        server.start();
+        server.awaitStart();
+        WsClient client = new WsClient(new URI("ws://localhost:" + server.getPort() + "/api/ws"), requestTimeoutMs);
+        if (!client.connectBlocking(2000, TimeUnit.MILLISECONDS)) {
+            throw new IllegalStateException("Test client failed to connect to the embedded WS server");
+        }
+        this.client = client;
+        return client;
+    }
+
     @Test
     void realConnection_serverClosesOnRejectedAuth_waitForReplyFailsFastWithCloseInfo() throws Exception {
         WsClient client = connectRealClient();
@@ -107,7 +126,9 @@ class WsClientTest {
         assertThatThrownBy(() -> {
             client.authenticate(AuthCmd.apiKey("my-api-key"));
             client.subscribeForTelemetry(List.of(UUID.randomUUID()), List.of("temperature")).waitForReply();
-        }).isInstanceOf(WsClient.ClosedException.class);
+        }).isInstanceOf(WsClient.ClosedException.class)
+                .hasMessageContaining("code=1007")
+                .hasMessageContaining("bad key");
 
         assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofMillis(1500));
     }
@@ -124,12 +145,7 @@ class WsClientTest {
 
     @Test
     void realConnection_noReplyWithinTimeout_throwsTimeoutWithoutCloseInfo() throws Exception {
-        server = new RecordingWsServer();
-        server.start();
-        server.awaitStart();
-        WsClient client = new WsClient(new URI("ws://localhost:" + server.getPort() + "/api/ws"), 200);
-        assertThat(client.connectBlocking(2000, TimeUnit.MILLISECONDS)).isTrue();
-        this.client = client;
+        WsClient client = connectRealClient(200);
 
         client.send("{}");
 
@@ -173,32 +189,6 @@ class WsClientTest {
         return captor.getValue();
     }
 
-    // real socket tests below - a mocked send() can't catch a wrong frame ordering or a
-    // serialization shape that only breaks against an actual peer
-
-    private WsClient connectRealClient() throws Exception {
-        server = new RecordingWsServer();
-        server.start();
-        server.awaitStart();
-        WsClient client = new WsClient(new URI("ws://localhost:" + server.getPort() + "/api/ws"), 2000);
-        if (!client.connectBlocking(2000, TimeUnit.MILLISECONDS)) {
-            throw new IllegalStateException("Test client failed to connect to the embedded WS server");
-        }
-        this.client = client;
-        return client;
-    }
-
-    @Test
-    void realConnection_authenticate_serverReceivesTokenOverTheWire() throws Exception {
-        WsClient client = connectRealClient();
-
-        client.authenticate(AuthCmd.token("jwt-token"));
-
-        String received = server.awaitMessage();
-        CmdsWrapper wrapper = JacksonUtil.fromString(received, CmdsWrapper.class);
-        assertThat(wrapper.getAuthCmd().getToken()).isEqualTo("jwt-token");
-    }
-
     @Test
     void realConnection_authenticateGoesOutBeforeSubscribe() throws Exception {
         WsClient client = connectRealClient();
@@ -209,9 +199,9 @@ class WsClientTest {
         String first = server.awaitMessage();
         String second = server.awaitMessage();
 
-        assertThat(JacksonUtil.fromString(first, CmdsWrapper.class).getAuthCmd())
+        assertThat(JacksonUtil.fromString(first, CmdsWrapper.class).getAuthCmd().getToken())
                 .as("first frame must be the auth command")
-                .isNotNull();
+                .isEqualTo("jwt-token");
         assertThat(JacksonUtil.fromString(second, CmdsWrapper.class).getCmds())
                 .as("second frame must be the subscribe command")
                 .isNotNull();
@@ -232,19 +222,6 @@ class WsClientTest {
         List<?> updates = client.waitForUpdates(2000);
         assertThat(updates).isNotNull().isNotEmpty();
         assertThat(client.getLatest(deviceId)).containsEntry("temperature", "42");
-    }
-
-    @Test
-    void realConnection_serverClosesBeforeReply_waitForReplyThrowsWithCloseDiagnostics() throws Exception {
-        WsClient client = connectRealClient();
-        server.onMessage((conn, message) -> conn.close(1000, "test close"));
-
-        client.subscribeForTelemetry(List.of(UUID.randomUUID()), List.of("temperature"));
-
-        assertThatThrownBy(client::waitForReply)
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("WebSocket closed")
-                .hasMessageContaining("code=1000");
     }
 
     private static String entityDataUpdateJson(UUID deviceId, String value) {

@@ -64,6 +64,7 @@ public class WsClient extends WebSocketClient implements AutoCloseable {
     // set once the socket closes, so a later failure can report why
     private volatile String closeInfo;
 
+    // BaseMonitoringService falls back to a JWT only on this exception
     public static class ClosedException extends IllegalStateException {
         public ClosedException(String message) {
             super(message);
