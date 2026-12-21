@@ -126,11 +126,22 @@ class WsClientTest {
         assertThatThrownBy(() -> {
             client.authenticate(AuthCmd.apiKey("my-api-key"));
             client.subscribeForTelemetry(List.of(UUID.randomUUID()), List.of("temperature")).waitForReply();
-        }).isInstanceOf(WsClient.ClosedException.class)
-                .hasMessageContaining("code=1007")
-                .hasMessageContaining("bad key");
+        }).isInstanceOf(WsClient.ClosedException.class);
 
         assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofMillis(1500));
+    }
+
+    @Test
+    void realConnection_serverClosesBeforeReply_waitForReplyReportsCloseCodeAndReason() throws Exception {
+        WsClient client = connectRealClient();
+        server.onMessage((conn, message) -> conn.close(1007, "bad key"));
+
+        client.subscribeForTelemetry(List.of(UUID.randomUUID()), List.of("temperature"));
+
+        assertThatThrownBy(client::waitForReply)
+                .isInstanceOf(WsClient.ClosedException.class)
+                .hasMessageContaining("code=1007")
+                .hasMessageContaining("bad key");
     }
 
     @Test

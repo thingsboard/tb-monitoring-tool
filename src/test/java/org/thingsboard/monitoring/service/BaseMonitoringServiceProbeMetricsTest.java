@@ -260,6 +260,25 @@ public class BaseMonitoringServiceProbeMetricsTest {
     }
 
     @Test
+    public void apiKeyMode_cachedJwtClosedByServer_retriesOnceWithAFreshJwtInTheSameCycle() throws Exception {
+        givenApiKeyMode();
+        givenApiKeyWsAuthRejected();
+        WsClient dead = mock(WsClient.class);
+        when(dead.subscribeForTelemetry(any(), any())).thenReturn(dead);
+        when(dead.waitForReply()).thenThrow(new WsClient.ClosedException("WS closed before a reply arrived"));
+        when(tbClient.getImpersonatedJwt()).thenReturn("dead-jwt", "fresh-jwt");
+        when(wsClientFactory.createClient(AuthCmd.token("dead-jwt"))).thenReturn(dead);
+        when(wsClientFactory.createClient(AuthCmd.token("fresh-jwt"))).thenReturn(wsClient);
+
+        service.runChecks();
+
+        verify(tbClient).clearImpersonatedJwt();
+        verify(dead).close();
+        verify(reporter, never()).serviceFailure(any(), any());
+        verify(probeMetricsRecorder).recordProbe(eq(MonitoredServiceKey.WS), eq(true));
+    }
+
+    @Test
     public void apiKeyMode_jwtRetryFailsForAnotherReason_keepsTheCachedJwt() throws Exception {
         givenApiKeyMode();
         givenApiKeyWsAuthRejected();
