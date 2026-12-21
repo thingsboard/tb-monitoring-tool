@@ -29,6 +29,10 @@ import org.thingsboard.server.common.data.User;
 import org.thingsboard.server.common.data.id.AssetId;
 import org.thingsboard.server.common.data.id.UserId;
 
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -45,6 +49,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.header;
@@ -63,17 +68,17 @@ class TbClientTest {
     private TbClient tbClient;
     private RestTemplate restTemplate;
 
-    private static TbClient newClient(TbClient.AuthMode authMode, String apiKey, String username, String password) {
-        return new TbClient("http://example.com", 5000, authMode, apiKey, username, password);
+    private static TbClient newClient(String apiKey, String username, String password) {
+        return new TbClient("http://example.com", 5000, apiKey, username, password);
     }
 
-    private static TbClient newClient(TbClient.AuthMode authMode, String apiKey) {
-        return newClient(authMode, apiKey, "", "");
+    private static TbClient newClient(String apiKey) {
+        return newClient(apiKey, "", "");
     }
 
     @BeforeEach
     void setUp() {
-        tbClient = newClient(TbClient.AuthMode.LOGIN, "", "tenant@thingsboard.org", "tenant");
+        tbClient = newClient("", "tenant@thingsboard.org", "tenant");
         restTemplate = mock(RestTemplate.class);
         ReflectionTestUtils.setField(tbClient, "restTemplate", restTemplate);
     }
@@ -147,97 +152,164 @@ class TbClientTest {
     }
 
     @Test
-    void loginMode_getWsCredentialCallsUsernamePasswordLogin() {
-        TbClient client = spy(newClient(TbClient.AuthMode.LOGIN, "", "tenant@thingsboard.org", "tenant"));
+    void loginMode_logInCallsUsernamePasswordLogin() {
+        TbClient client = spy(newClient("", "tenant@thingsboard.org", "tenant"));
         doReturn("jwt-token").when(client).getToken();
         doNothing().when(client).login("tenant@thingsboard.org", "tenant");
 
-        String result = client.getWsCredential();
+        String result = client.logIn();
 
         verify(client).login("tenant@thingsboard.org", "tenant");
         assertThat(result).isEqualTo("jwt-token");
     }
 
     @Test
-    void apiKeyMode_getWsCredentialImpersonatesSelfForJwtNotLogin() {
-        TbClient client = spy(newClient(TbClient.AuthMode.API_KEY, "my-api-key"));
-        User user = mock(User.class);
-        UserId userId = new UserId(UUID.randomUUID());
-        doReturn(userId).when(user).getId();
-        doReturn(Optional.of(user)).when(client).getUser();
-        doReturn(Optional.of(JacksonUtil.toJsonNode("{\"token\": \"impersonated-jwt\"}"))).when(client).getUserToken(userId);
+    void apiKeyMode_getImpersonatedJwtImpersonatesSelfForJwtNotLogin() {
+        String jwt = jwtExpiringIn(Duration.ofHours(2));
+        TbClient client = apiKeyClientMinting(jwt);
 
-        String result = client.getWsCredential();
+        String result = client.getImpersonatedJwt();
 
         verify(client, never()).login(anyString(), anyString());
         verify(client).getUser();
-        verify(client).getUserToken(userId);
-        assertThat(result).isEqualTo("impersonated-jwt");
+        verify(client).getUserToken(any());
+        assertThat(result).isEqualTo(jwt);
+    }
+
+    private static String jwtExpiringIn(Duration ttl) {
+        String payload = "{\"exp\":" + (System.currentTimeMillis() + ttl.toMillis()) / 1000 + "}";
+        return "header." + Base64.getUrlEncoder().withoutPadding().encodeToString(payload.getBytes(StandardCharsets.UTF_8)) + ".sig";
+    }
+
+    private static TbClient apiKeyClient() {
+        return spy(newClient("my-api-key"));
+    }
+
+    private static TbClient apiKeyClientWithUser() {
+        TbClient client = apiKeyClient();
+        User user = mock(User.class);
+        doReturn(new UserId(UUID.randomUUID())).when(user).getId();
+        doReturn(Optional.of(user)).when(client).getUser();
+        return client;
+    }
+
+    private static TbClient apiKeyClientMinting(String... jwts) {
+        TbClient client = apiKeyClientWithUser();
+        Object[] rest = Arrays.stream(jwts).skip(1).map(TbClientTest::tokenResponse).toArray();
+        doReturn(tokenResponse(jwts[0]), rest).when(client).getUserToken(any());
+        return client;
+    }
+
+    private static Optional<JsonNode> tokenResponse(String jwt) {
+        return Optional.of(JacksonUtil.toJsonNode("{\"token\": \"" + jwt + "\"}"));
     }
 
     @Test
-    void apiKeyMode_getUserReturnsEmpty_getWsCredentialThrows() {
-        TbClient client = spy(newClient(TbClient.AuthMode.API_KEY, "my-api-key"));
+    void apiKeyMode_getImpersonatedJwt_reusesJwtUntilNearExpiry() {
+        String first = jwtExpiringIn(Duration.ofHours(2));
+        TbClient client = apiKeyClientMinting(first, jwtExpiringIn(Duration.ofHours(3)));
+
+        assertThat(client.getImpersonatedJwt()).isEqualTo(first);
+        assertThat(client.getImpersonatedJwt()).isEqualTo(first);
+
+        verify(client, times(1)).getUserToken(any());
+    }
+
+    @Test
+    void apiKeyMode_getImpersonatedJwt_reissuesJwtOnceWithinRefreshMargin() {
+        String nearlyExpired = jwtExpiringIn(Duration.ofSeconds(30));
+        String fresh = jwtExpiringIn(Duration.ofHours(2));
+        TbClient client = apiKeyClientMinting(nearlyExpired, fresh);
+
+        assertThat(client.getImpersonatedJwt()).isEqualTo(nearlyExpired);
+        assertThat(client.getImpersonatedJwt()).isEqualTo(fresh);
+        assertThat(client.getImpersonatedJwt()).isEqualTo(fresh);
+
+        verify(client, times(2)).getUserToken(any());
+    }
+
+    @Test
+    void apiKeyMode_requireUser_validatesViaGetUserWithoutMintingJwt() {
+        TbClient client = apiKeyClientWithUser();
+
+        client.requireUser();
+
+        verify(client, never()).getUserToken(any());
+    }
+
+    @Test
+    void apiKeyMode_requireUser_getUserReturnsEmpty_throws() {
+        TbClient client = apiKeyClient();
         doReturn(Optional.empty()).when(client).getUser();
 
-        assertThatIllegalStateException().isThrownBy(client::getWsCredential);
+        assertThatIllegalStateException().isThrownBy(client::requireUser);
     }
 
     @Test
-    void apiKeyMode_getUserThrowsHttpError_getWsCredentialPropagates() {
-        TbClient client = spy(newClient(TbClient.AuthMode.API_KEY, "my-api-key"));
+    void apiKeyMode_getUserReturnsEmpty_getImpersonatedJwtThrows() {
+        TbClient client = apiKeyClient();
+        doReturn(Optional.empty()).when(client).getUser();
+
+        assertThatIllegalStateException().isThrownBy(client::getImpersonatedJwt);
+    }
+
+    @Test
+    void apiKeyMode_getUserThrowsHttpError_getImpersonatedJwtPropagates() {
+        TbClient client = apiKeyClient();
         HttpClientErrorException httpError = HttpClientErrorException.create(HttpStatus.UNAUTHORIZED, "Unauthorized", null, null, null);
         doThrow(httpError).when(client).getUser();
 
-        assertThatThrownBy(client::getWsCredential).isSameAs(httpError);
+        assertThatThrownBy(client::getImpersonatedJwt).isSameAs(httpError);
     }
 
     @Test
-    void apiKeyMode_getUserTokenReturnsEmpty_getWsCredentialThrows() {
-        TbClient client = spy(newClient(TbClient.AuthMode.API_KEY, "my-api-key"));
-        doReturn(Optional.of(mock(User.class))).when(client).getUser();
+    void apiKeyMode_getUserTokenReturnsEmpty_getImpersonatedJwtThrows() {
+        TbClient client = apiKeyClientWithUser();
         doReturn(Optional.empty()).when(client).getUserToken(any());
 
-        assertThatIllegalStateException().isThrownBy(client::getWsCredential);
+        assertThatIllegalStateException().isThrownBy(client::getImpersonatedJwt);
     }
 
     @Test
-    void apiKeyPresent_overridesAuthModeLogin() {
-        TbClient client = newClient(TbClient.AuthMode.LOGIN, "my-api-key", "tenant@thingsboard.org", "tenant");
+    void apiKeyPresent_winsOverUsernamePassword() {
+        TbClient client = newClient("my-api-key", "tenant@thingsboard.org", "tenant");
 
         assertThat(client.getAuthMode()).isEqualTo(TbClient.AuthMode.API_KEY);
     }
 
     @Test
-    void apiKeyMode_blankApiKey_constructorThrows() {
-        assertThatIllegalStateException().isThrownBy(() -> newClient(TbClient.AuthMode.API_KEY, ""));
+    void blankApiKey_usesLoginMode() {
+        TbClient client = newClient("", "tenant@thingsboard.org", "tenant");
+
+        assertThat(client.getAuthMode()).isEqualTo(TbClient.AuthMode.LOGIN);
     }
 
     @Test
     void loginMode_blankUsername_constructorThrows() {
-        assertThatIllegalStateException().isThrownBy(() -> newClient(TbClient.AuthMode.LOGIN, "", "", "tenant"));
+        assertThatIllegalStateException().isThrownBy(() -> newClient("", "", "tenant"));
     }
 
     @Test
     void loginMode_blankPassword_constructorThrows() {
-        assertThatIllegalStateException().isThrownBy(() -> newClient(TbClient.AuthMode.LOGIN, "", "tenant@thingsboard.org", ""));
+        assertThatIllegalStateException().isThrownBy(() -> newClient("", "tenant@thingsboard.org", ""));
     }
 
     @Test
-    void apiKeyMode_getWsCredential_authenticatesWithApiKeyAndReturnsImpersonatedJwt() {
-        TbClient client = newClient(TbClient.AuthMode.API_KEY, "my-api-key");
+    void apiKeyMode_getImpersonatedJwt_authenticatesWithApiKeyAndReturnsImpersonatedJwt() {
+        TbClient client = newClient("my-api-key");
         MockRestServiceServer server = MockRestServiceServer.createServer(client.getRestTemplate());
         UUID userId = UUID.randomUUID();
+        String jwt = jwtExpiringIn(Duration.ofHours(2));
         server.expect(requestTo("http://example.com/api/auth/user"))
                 .andExpect(header("X-Authorization", "ApiKey my-api-key"))
                 .andRespond(withSuccess("{\"id\":{\"entityType\":\"USER\",\"id\":\"" + userId + "\"}}", MediaType.APPLICATION_JSON));
         server.expect(requestTo("http://example.com/api/user/" + userId + "/token"))
                 .andExpect(header("X-Authorization", "ApiKey my-api-key"))
-                .andRespond(withSuccess("{\"token\":\"impersonated-jwt\"}", MediaType.APPLICATION_JSON));
+                .andRespond(withSuccess("{\"token\":\"" + jwt + "\"}", MediaType.APPLICATION_JSON));
 
-        String result = client.getWsCredential();
+        String result = client.getImpersonatedJwt();
 
-        assertThat(result).isEqualTo("impersonated-jwt");
+        assertThat(result).isEqualTo(jwt);
         server.verify();
     }
 

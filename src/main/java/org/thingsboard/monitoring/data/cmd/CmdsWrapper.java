@@ -20,8 +20,7 @@ import lombok.Data;
 
 import java.util.List;
 
-// mirrors application's org.thingsboard.server.service.ws.WsCommandsWrapper
-// NON_NULL: same reasoning as AuthCmd - omit whichever of authCmd/cmds isn't in use
+// mirrors the server's WsCommandsWrapper; NON_NULL omits whichever of authCmd/cmds is unused
 @JsonInclude(JsonInclude.Include.NON_NULL)
 @Data
 public class CmdsWrapper {

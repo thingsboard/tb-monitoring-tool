@@ -19,16 +19,21 @@ import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpClientErrorException;
+import org.thingsboard.common.util.JacksonUtil;
 import org.thingsboard.monitoring.util.RestTemplateUtils;
 import org.thingsboard.rest.client.RestClient;
 import org.thingsboard.server.common.data.User;
 import org.thingsboard.server.common.data.id.AssetId;
 import org.thingsboard.server.common.data.id.DashboardId;
 
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.Base64;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -43,57 +48,76 @@ public class TbClient extends RestClient {
     private final String username;
     private final String password;
 
+    private static final long JWT_REFRESH_MARGIN_MS = Duration.ofMinutes(2).toMillis();
+    private String wsJwt;
+    private long wsJwtExpiresAtMs;
+
+    @Autowired
     public TbClient(@Value("${monitoring.rest.base_url}") String baseUrl,
                     @Value("${monitoring.rest.request_timeout_ms}") int requestTimeoutMs,
-                    @Value("${monitoring.rest.auth_mode:LOGIN}") AuthMode authMode,
                     @Value("${monitoring.rest.api_key:}") String apiKey,
                     @Value("${monitoring.rest.username:}") String username,
                     @Value("${monitoring.rest.password:}") String password) {
-        // an api_key takes priority over auth_mode: LOGIN whenever both happen to be configured -
-        // no need to also flip auth_mode to API_KEY by hand
+        this(baseUrl, requestTimeoutMs, StringUtils.isNotBlank(apiKey), apiKey, username, password);
+    }
+
+    private TbClient(String baseUrl, int requestTimeoutMs, boolean useApiKey, String apiKey, String username, String password) {
         super(RestTemplateUtils.build(requestTimeoutMs), baseUrl,
-                StringUtils.isNotBlank(apiKey) ? AuthType.API_KEY : AuthType.JWT,
-                StringUtils.isNotBlank(apiKey) ? apiKey : null);
-        this.authMode = StringUtils.isNotBlank(apiKey) ? AuthMode.API_KEY : authMode;
+                useApiKey ? AuthType.API_KEY : AuthType.JWT, useApiKey ? apiKey : null);
+        this.authMode = useApiKey ? AuthMode.API_KEY : AuthMode.LOGIN;
         this.apiKey = apiKey;
         this.username = username;
         this.password = password;
-        if (this.authMode == AuthMode.API_KEY && StringUtils.isBlank(apiKey)) {
-            throw new IllegalStateException("monitoring.rest.api_key must be set when monitoring.rest.auth_mode is API_KEY");
-        }
         if (this.authMode == AuthMode.LOGIN && (StringUtils.isBlank(username) || StringUtils.isBlank(password))) {
-            throw new IllegalStateException("monitoring.rest.username and monitoring.rest.password must be set when monitoring.rest.auth_mode is LOGIN");
+            throw new IllegalStateException("monitoring.rest.username and monitoring.rest.password must be set when monitoring.rest.api_key is not");
         }
         log.info("Starting TbClient with auth mode: {}", this.authMode);
     }
 
     @PostConstruct
     private void init() {
-        getWsCredential();
+        if (authMode == AuthMode.API_KEY) {
+            requireUser();
+        } else {
+            logIn();
+        }
     }
 
     public AuthMode getAuthMode() {
         return authMode;
     }
 
-    // returns a JWT for WsClient#authenticate - the server only accepts a token there, not an api
-    // key (see AuthCmd), so in API_KEY mode this impersonates ourselves via the already-established
-    // api key session to mint one, instead of a real username/password login - which is exactly what
-    // API_KEY mode exists to avoid (e.g. when the account has forced 2FA or password expiration)
-    public String getWsCredential() {
-        if (authMode == AuthMode.API_KEY) {
-            Optional<User> user = getUser();
-            if (user.isEmpty()) {
-                throw new IllegalStateException("API key authentication failed - no user returned");
-            }
-            Optional<JsonNode> tokenInfo = getUserToken(user.get().getId());
+    public String getApiKey() {
+        return apiKey;
+    }
+
+    public User requireUser() {
+        return getUser().orElseThrow(() -> new IllegalStateException("API key authentication failed - no user returned"));
+    }
+
+    public String logIn() {
+        login(username, password);
+        return getToken();
+    }
+
+    // JWT fallback for servers without api-key WS auth (pre-4.4), minted for the key's own user and
+    // reused until shortly before it expires
+    public String getImpersonatedJwt() {
+        if (wsJwt == null || System.currentTimeMillis() >= wsJwtExpiresAtMs - JWT_REFRESH_MARGIN_MS) {
+            Optional<JsonNode> tokenInfo = getUserToken(requireUser().getId());
             if (tokenInfo.isEmpty()) {
                 throw new IllegalStateException("Failed to obtain a WS token for the API key user - check that token access is enabled for it");
             }
-            return tokenInfo.get().get("token").asText();
+            String jwt = tokenInfo.get().get("token").asText();
+            wsJwtExpiresAtMs = jwtExpiryMs(jwt);
+            wsJwt = jwt;
         }
-        login(username, password);
-        return getToken();
+        return wsJwt;
+    }
+
+    private static long jwtExpiryMs(String jwt) {
+        String payload = new String(Base64.getUrlDecoder().decode(jwt.split("\\.")[1]), StandardCharsets.UTF_8);
+        return JacksonUtil.toJsonNode(payload).get("exp").asLong() * 1000;
     }
 
     // RestClient.baseURL is protected but has no accessor of its own.

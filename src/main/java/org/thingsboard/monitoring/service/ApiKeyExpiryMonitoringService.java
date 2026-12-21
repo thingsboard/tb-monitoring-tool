@@ -36,6 +36,7 @@ import java.time.Duration;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 
 @Component
 @RequiredArgsConstructor
@@ -57,8 +58,7 @@ public class ApiKeyExpiryMonitoringService {
         }
     }
 
-    @Scheduled(initialDelayString = "${monitoring.rest.api_key_expiry_check_initial_delay_ms:60000}",
-            fixedDelayString = "${monitoring.rest.api_key_expiry_check_interval_ms:86400000}")
+    @Scheduled(initialDelay = 1, fixedDelay = 24 * 60, timeUnit = TimeUnit.MINUTES)
     void checkApiKeyExpiry() {
         if (tbClient.getAuthMode() != TbClient.AuthMode.API_KEY || StringUtils.isBlank(apiKeyDescription)) {
             return;
@@ -71,37 +71,28 @@ public class ApiKeyExpiryMonitoringService {
             }
             resolveMonitoredApiKey(user.get().getId()).ifPresent(this::notifyIfExpiringOrExpired);
         } catch (HttpClientErrorException.Unauthorized e) {
-            // the monitored key also authenticates this very call, so a 401 here - not
-            // apiKeyInfo.isExpired() below - is the only way real-world expiry is ever observed:
-            // once the key actually expires, the server rejects it before getUser()/getUserApiKeys() return
+            // the key also authenticates this call, so real expiry shows up as a 401, never as isExpired() below
             notificationService.sendNotification(ApiKeyExpiryWarningNotification.expired(apiKeyDescription));
         } catch (Exception e) {
             log.warn("Failed to check API key expiry", e);
         }
     }
 
-    // descriptions aren't unique - if rotation left an old key behind with the same description,
-    // prefer enabled ones, and among several enabled matches, the one closest to expiring; a
-    // never-expiring match is treated as infinitely far away so it's picked last
+    // descriptions aren't unique: among enabled exact matches take the one closest to expiring (never-expiring last)
     private Optional<ApiKeyInfo> resolveMonitoredApiKey(UserId userId) {
-        // page size generously bounds this to any realistic number of API keys per user - full pagination isn't worth the complexity here
+        // 1000 bounds any realistic key count per user - no pagination
         PageData<ApiKeyInfo> page = tbClient.getUserApiKeys(userId, new PageLink(1000, 0, apiKeyDescription));
         List<ApiKeyInfo> matches = page.getData().stream()
-                .filter(key -> apiKeyDescription.equals(key.getDescription()))
+                .filter(key -> key.isEnabled() && apiKeyDescription.equals(key.getDescription()))
                 .toList();
-        List<ApiKeyInfo> enabledMatches = matches.stream().filter(ApiKeyInfo::isEnabled).toList();
-        if (enabledMatches.isEmpty()) {
-            if (matches.isEmpty()) {
-                log.warn("No API key found with description '{}' - cannot check expiry", apiKeyDescription);
-            } else {
-                log.warn("Found {} API key(s) with description '{}' but all are disabled - cannot check expiry", matches.size(), apiKeyDescription);
-            }
+        if (matches.isEmpty()) {
+            log.warn("No enabled API key with description '{}' - cannot check expiry", apiKeyDescription);
             return Optional.empty();
         }
-        if (enabledMatches.size() > 1) {
-            log.warn("Found {} enabled API keys with description '{}' - descriptions should be unique; using the one closest to expiring for expiry checks", enabledMatches.size(), apiKeyDescription);
+        if (matches.size() > 1) {
+            log.warn("Found {} enabled API keys with description '{}' - using the one closest to expiring", matches.size(), apiKeyDescription);
         }
-        return enabledMatches.stream()
+        return matches.stream()
                 .min(Comparator.comparingLong(key -> key.getExpirationTime() == 0 ? Long.MAX_VALUE : key.getExpirationTime()));
     }
 
@@ -118,9 +109,7 @@ public class ApiKeyExpiryMonitoringService {
         if (daysLeft > warningDays) {
             return;
         }
-        // ceilDiv rounds any remaining time up to a full day, so daysLeft == 1 covers anywhere
-        // from 24h down to a few minutes left - call that out explicitly instead of the
-        // misleadingly reassuring "expires in 1 day" for what may be an imminent expiry
+        // ceilDiv rounds up, so daysLeft == 1 may mean minutes left - don't say "1 day"
         if (daysLeft <= 1) {
             notificationService.sendNotification(ApiKeyExpiryWarningNotification.expiringWithinADay(apiKeyDescription));
         } else {

@@ -22,6 +22,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.thingsboard.common.util.JacksonUtil;
+import org.thingsboard.monitoring.data.cmd.AuthCmd;
 import org.thingsboard.monitoring.data.cmd.CmdsWrapper;
 import org.thingsboard.monitoring.data.cmd.EntityDataCmd;
 import org.thingsboard.monitoring.data.cmd.EntityDataUpdate;
@@ -32,6 +33,7 @@ import org.thingsboard.server.common.data.query.TsValue;
 
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -72,7 +74,7 @@ class WsClientTest {
     void authenticate_sendsAuthCmdWithTokenSet() throws Exception {
         WsClient client = newClient();
 
-        client.authenticate("jwt-token");
+        client.authenticate(AuthCmd.token("jwt-token"));
 
         String json = captureSentJson(client);
         assertThat(json).contains("\"token\"");
@@ -81,6 +83,40 @@ class WsClientTest {
         assertThat(wrapper.getAuthCmd()).isNotNull();
         assertThat(wrapper.getAuthCmd().getToken()).isEqualTo("jwt-token");
         assertThat(wrapper.getCmds()).isNull();
+    }
+
+    @Test
+    void authenticate_withToken_omitsApiKeyProperty() throws Exception {
+        WsClient client = newClient();
+
+        client.authenticate(AuthCmd.token("jwt-token"));
+
+        assertThat(captureSentJson(client)).doesNotContain("apiKey");
+    }
+
+    @Test
+    void authenticate_withApiKey_sendsApiKeyAndOmitsToken() throws Exception {
+        WsClient client = newClient();
+
+        client.authenticate(AuthCmd.apiKey("my-api-key"));
+
+        String json = captureSentJson(client);
+        assertThat(json).doesNotContain("\"token\"");
+        assertThat(JacksonUtil.fromString(json, CmdsWrapper.class).getAuthCmd().getApiKey()).isEqualTo("my-api-key");
+    }
+
+    @Test
+    void realConnection_serverClosesOnRejectedAuth_waitForReplyFailsFastWithCloseInfo() throws Exception {
+        WsClient client = connectRealClient();
+        server.onMessage((conn, message) -> conn.close(1007, "bad key"));
+
+        long start = System.nanoTime();
+        assertThatThrownBy(() -> {
+            client.authenticate(AuthCmd.apiKey("my-api-key"));
+            client.subscribeForTelemetry(List.of(UUID.randomUUID()), List.of("temperature")).waitForReply();
+        }).isInstanceOf(WsClient.ClosedException.class);
+
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofMillis(1500));
     }
 
     @Test
@@ -127,7 +163,7 @@ class WsClientTest {
     void realConnection_authenticate_serverReceivesTokenOverTheWire() throws Exception {
         WsClient client = connectRealClient();
 
-        client.authenticate("jwt-token");
+        client.authenticate(AuthCmd.token("jwt-token"));
 
         String received = server.awaitMessage();
         CmdsWrapper wrapper = JacksonUtil.fromString(received, CmdsWrapper.class);
@@ -138,7 +174,7 @@ class WsClientTest {
     void realConnection_authenticateGoesOutBeforeSubscribe() throws Exception {
         WsClient client = connectRealClient();
 
-        client.authenticate("jwt-token");
+        client.authenticate(AuthCmd.token("jwt-token"));
         client.subscribeForTelemetry(List.of(UUID.randomUUID()), List.of("temperature"));
 
         String first = server.awaitMessage();

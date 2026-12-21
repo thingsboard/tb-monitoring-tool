@@ -18,11 +18,10 @@ package org.thingsboard.monitoring.data.cmd;
 import lombok.Data;
 import org.thingsboard.server.common.data.query.EntityDataQuery;
 
-// hand-rolled mirror of application's org.thingsboard.server.service.ws.telemetry.cmd.v2.EntityDataCmd
 @Data
 public class EntityDataCmd {
 
-    // must match the server's @JsonSubTypes discriminator for this command - not compile-checked against it
+    // must match the server's @JsonSubTypes discriminator - not compile-checked
     public static final String TYPE = "ENTITY_DATA";
 
     private int cmdId;

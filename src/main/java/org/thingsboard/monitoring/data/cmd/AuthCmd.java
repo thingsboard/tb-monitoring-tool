@@ -15,12 +15,28 @@
  */
 package org.thingsboard.monitoring.data.cmd;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import lombok.Data;
 
+// NON_NULL: a pre-4.4 server may reject the unknown "apiKey" property even when it's null
+@JsonInclude(JsonInclude.Include.NON_NULL)
 @Data
 public class AuthCmd {
 
     private int cmdId;
     private String token;
+    private String apiKey;
+
+    public static AuthCmd token(String token) {
+        AuthCmd cmd = new AuthCmd();
+        cmd.setToken(token);
+        return cmd;
+    }
+
+    public static AuthCmd apiKey(String apiKey) {
+        AuthCmd cmd = new AuthCmd();
+        cmd.setApiKey(apiKey);
+        return cmd;
+    }
 
 }
