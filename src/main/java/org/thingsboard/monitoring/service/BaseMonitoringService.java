@@ -451,18 +451,16 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
                 throw apiKeyFailure;
             }
             log.debug("WS closed on the API key, retrying with a JWT", apiKeyFailure);
-            ServiceFailureException jwtFailure;
-            try {
-                return connectWithJwt();
-            } catch (ServiceFailureException e) {
-                jwtFailure = e;
-            }
-            if (jwtFailure.getCause() instanceof WsClient.ClosedException) {
-                tbClient.clearImpersonatedJwt();
+            ServiceFailureException jwtFailure = null;
+            for (int attempt = 0; attempt < 2; attempt++) {
                 try {
                     return connectWithJwt();
                 } catch (ServiceFailureException e) {
                     jwtFailure = e;
+                    if (attempt == 1 || !(e.getCause() instanceof WsClient.ClosedException)) {
+                        break;
+                    }
+                    tbClient.clearImpersonatedJwt();
                 }
             }
             throw fallbackFailure(jwtFailure.getServiceKey(), apiKeyFailure, jwtFailure);

@@ -129,10 +129,15 @@ public class BaseMonitoringServiceProbeMetricsTest {
         when(wsClient.waitForReply()).thenReturn(null);
     }
 
+    private WsClient givenWsClosedOnReply() throws Exception {
+        WsClient closing = mock(WsClient.class);
+        when(closing.subscribeForTelemetry(any(), any())).thenReturn(closing);
+        when(closing.waitForReply()).thenThrow(new WsClient.ClosedException("WS closed before a reply arrived"));
+        return closing;
+    }
+
     private WsClient givenApiKeyWsAuthRejected() throws Exception {
-        WsClient rejected = mock(WsClient.class);
-        when(rejected.subscribeForTelemetry(any(), any())).thenReturn(rejected);
-        when(rejected.waitForReply()).thenThrow(new WsClient.ClosedException("WS closed before a reply arrived"));
+        WsClient rejected = givenWsClosedOnReply();
         when(wsClientFactory.createClient(AuthCmd.apiKey("my-api-key"))).thenReturn(rejected);
         return rejected;
     }
@@ -245,27 +250,26 @@ public class BaseMonitoringServiceProbeMetricsTest {
     }
 
     @Test
-    public void apiKeyMode_jwtRetryClosedByServer_dropsTheCachedJwt() throws Exception {
+    public void apiKeyMode_freshJwtAlsoClosedByServer_reportsFailureAfterExactlyOneRetry() throws Exception {
         givenApiKeyMode();
         givenApiKeyWsAuthRejected();
-        WsClient retry = mock(WsClient.class);
-        when(retry.subscribeForTelemetry(any(), any())).thenReturn(retry);
-        when(retry.waitForReply()).thenThrow(new WsClient.ClosedException("WS closed before a reply arrived"));
+        WsClient closing = givenWsClosedOnReply();
         when(tbClient.getImpersonatedJwt()).thenReturn("minted-jwt");
-        when(wsClientFactory.createClient(AuthCmd.token("minted-jwt"))).thenReturn(retry);
+        when(wsClientFactory.createClient(AuthCmd.token("minted-jwt"))).thenReturn(closing);
 
         service.runChecks();
 
-        verify(tbClient).clearImpersonatedJwt();
+        verify(tbClient, times(2)).getImpersonatedJwt();
+        verify(tbClient, times(1)).clearImpersonatedJwt();
+        verify(reporter).serviceFailure(eq(MonitoredServiceKey.WS_SUBSCRIBE), any());
+        verify(probeMetricsRecorder).recordProbe(eq(MonitoredServiceKey.WS), eq(false));
     }
 
     @Test
     public void apiKeyMode_cachedJwtClosedByServer_retriesOnceWithAFreshJwtInTheSameCycle() throws Exception {
         givenApiKeyMode();
         givenApiKeyWsAuthRejected();
-        WsClient dead = mock(WsClient.class);
-        when(dead.subscribeForTelemetry(any(), any())).thenReturn(dead);
-        when(dead.waitForReply()).thenThrow(new WsClient.ClosedException("WS closed before a reply arrived"));
+        WsClient dead = givenWsClosedOnReply();
         when(tbClient.getImpersonatedJwt()).thenReturn("dead-jwt", "fresh-jwt");
         when(wsClientFactory.createClient(AuthCmd.token("dead-jwt"))).thenReturn(dead);
         when(wsClientFactory.createClient(AuthCmd.token("fresh-jwt"))).thenReturn(wsClient);
