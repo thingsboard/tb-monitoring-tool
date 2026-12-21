@@ -73,9 +73,9 @@ public class ApiKeyExpiryMonitoringService {
                 log.warn("Failed to check API key expiry: could not resolve the current user");
                 return;
             }
-            resolveMonitoredApiKey(user.get().getId()).ifPresent(this::notifyIfExpiringOrExpired);
+            resolveMonitoredApiKey(user.get().getId()).ifPresent(this::notifyIfExpiring);
         } catch (HttpClientErrorException.Unauthorized e) {
-            // the key also authenticates this call, so real expiry shows up as a 401, never as isExpired() below
+            // the key also authenticates this call, so real expiry of the configured key shows up as a 401
             notificationService.sendNotification(ApiKeyExpiryWarningNotification.expired(apiKeyDescription));
         } catch (Exception e) {
             log.warn("Failed to check API key expiry", e);
@@ -87,10 +87,10 @@ public class ApiKeyExpiryMonitoringService {
         // 1000 bounds any realistic key count per user - no pagination
         PageData<ApiKeyInfo> page = tbClient.getUserApiKeys(userId, new PageLink(1000, 0, apiKeyDescription));
         List<ApiKeyInfo> matches = page.getData().stream()
-                .filter(key -> key.isEnabled() && apiKeyDescription.equals(key.getDescription()))
+                .filter(key -> key.isEnabled() && !key.isExpired() && apiKeyDescription.equals(key.getDescription()))
                 .toList();
         if (matches.isEmpty()) {
-            log.warn("No enabled API key with description '{}' - cannot check expiry", apiKeyDescription);
+            log.warn("No enabled, unexpired API key with description '{}' - cannot check expiry", apiKeyDescription);
             return Optional.empty();
         }
         if (matches.size() > 1) {
@@ -100,11 +100,7 @@ public class ApiKeyExpiryMonitoringService {
                 .min(Comparator.comparingLong(key -> key.getExpirationTime() == 0 ? Long.MAX_VALUE : key.getExpirationTime()));
     }
 
-    private void notifyIfExpiringOrExpired(ApiKeyInfo apiKeyInfo) {
-        if (apiKeyInfo.isExpired()) {
-            notificationService.sendNotification(ApiKeyExpiryWarningNotification.expired(apiKeyDescription));
-            return;
-        }
+    private void notifyIfExpiring(ApiKeyInfo apiKeyInfo) {
         if (apiKeyInfo.getExpirationTime() == 0) {
             return;
         }

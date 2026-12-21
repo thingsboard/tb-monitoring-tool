@@ -202,14 +202,13 @@ public class BaseMonitoringServiceProbeMetricsTest {
     }
 
     @Test
-    public void apiKeyMode_checkSucceeds_reportsApiKeyCheckLatencyAndMetrics() throws Exception {
+    public void apiKeyMode_checkSucceeds_reportsLoginLatencyAndApiKeyCheckMetrics() throws Exception {
         givenApiKeyMode();
         when(wsClientFactory.createClient(AuthCmd.apiKey("my-api-key"))).thenReturn(wsClient);
 
         service.runChecks();
 
-        verify(reporter).reportLatency(eq(Latencies.API_KEY_CHECK), anyLong());
-        verify(reporter, never()).reportLatency(eq(Latencies.LOG_IN), anyLong());
+        verify(reporter).reportLatency(eq(Latencies.LOG_IN), anyLong());
         verify(reporter).serviceIsOk(MonitoredServiceKey.API_KEY_CHECK);
         verify(probeMetricsRecorder).recordActionDuration(eq(MonitoredServiceKey.API_KEY_CHECK), eq("request"), anyLong());
     }
@@ -243,6 +242,52 @@ public class BaseMonitoringServiceProbeMetricsTest {
         verify(tbClient, never()).getImpersonatedJwt();
         verify(reporter).serviceFailure(eq(MonitoredServiceKey.WS_SUBSCRIBE), any());
         verify(probeMetricsRecorder).recordProbe(eq(MonitoredServiceKey.WS), eq(false));
+    }
+
+    @Test
+    public void apiKeyMode_jwtRetryClosedByServer_dropsTheCachedJwt() throws Exception {
+        givenApiKeyMode();
+        givenApiKeyWsAuthRejected();
+        WsClient retry = mock(WsClient.class);
+        when(retry.subscribeForTelemetry(any(), any())).thenReturn(retry);
+        when(retry.waitForReply()).thenThrow(new WsClient.ClosedException("WS closed before a reply arrived"));
+        when(tbClient.getImpersonatedJwt()).thenReturn("minted-jwt");
+        when(wsClientFactory.createClient(AuthCmd.token("minted-jwt"))).thenReturn(retry);
+
+        service.runChecks();
+
+        verify(tbClient).clearImpersonatedJwt();
+    }
+
+    @Test
+    public void apiKeyMode_jwtRetryFailsForAnotherReason_keepsTheCachedJwt() throws Exception {
+        givenApiKeyMode();
+        givenApiKeyWsAuthRejected();
+        when(tbClient.getImpersonatedJwt()).thenReturn("minted-jwt");
+        when(wsClientFactory.createClient(AuthCmd.token("minted-jwt"))).thenThrow(new RuntimeException("connect failed"));
+
+        service.runChecks();
+
+        verify(tbClient, never()).clearImpersonatedJwt();
+    }
+
+    @Test
+    public void wsSubscribeFailure_marksWsConnectOkSoItsIncidentRecovers() throws Exception {
+        givenWsSubscribeFails();
+
+        service.runChecks();
+
+        verify(reporter).serviceFailure(eq(MonitoredServiceKey.WS_SUBSCRIBE), any());
+        verify(reporter).serviceIsOk(MonitoredServiceKey.WS_CONNECT);
+    }
+
+    @Test
+    public void wsConnectFailure_doesNotMarkWsConnectOk() throws Exception {
+        givenWsConnectFails();
+
+        service.runChecks();
+
+        verify(reporter, never()).serviceIsOk(MonitoredServiceKey.WS_CONNECT);
     }
 
     @Test

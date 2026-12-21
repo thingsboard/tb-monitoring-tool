@@ -116,6 +116,10 @@ public class TbClient extends RestClient {
         return wsJwt;
     }
 
+    public void clearImpersonatedJwt() {
+        wsJwt = null;
+    }
+
     private static long jwtExpiryMs(String jwt) {
         String payload = new String(Base64.getUrlDecoder().decode(jwt.split("\\.")[1]), StandardCharsets.UTF_8);
         return JacksonUtil.toJsonNode(payload).get("exp").asLong() * 1000;

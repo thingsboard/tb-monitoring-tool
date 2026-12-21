@@ -217,6 +217,19 @@ class TbClientTest {
     }
 
     @Test
+    void apiKeyMode_clearImpersonatedJwt_forcesANewTokenOnTheNextCall() {
+        String first = jwtExpiringIn(Duration.ofHours(2));
+        String second = jwtExpiringIn(Duration.ofHours(2));
+        TbClient client = apiKeyClientMinting(first, second);
+
+        assertThat(client.getImpersonatedJwt()).isEqualTo(first);
+        client.clearImpersonatedJwt();
+        assertThat(client.getImpersonatedJwt()).isEqualTo(second);
+
+        verify(client, times(2)).getUserToken(any());
+    }
+
+    @Test
     void apiKeyMode_getImpersonatedJwt_reissuesJwtOnceWithinRefreshMargin() {
         String nearlyExpired = jwtExpiringIn(Duration.ofSeconds(30));
         String fresh = jwtExpiringIn(Duration.ofHours(2));

@@ -138,7 +138,6 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
 
             boolean apiKeyMode = tbClient.getAuthMode() == TbClient.AuthMode.API_KEY;
             String loginServiceKey = apiKeyMode ? MonitoredServiceKey.API_KEY_CHECK : MonitoredServiceKey.LOGIN;
-            String loginLatencyKey = apiKeyMode ? Latencies.API_KEY_CHECK : Latencies.LOG_IN;
             String loginJwt = null;
             boolean loginSuccess = false;
             try {
@@ -149,7 +148,7 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
                     loginJwt = tbClient.logIn();
                 }
                 long loginLatencyNanos = stopWatch.getTime();
-                reporter.reportLatency(loginLatencyKey, loginLatencyNanos);
+                reporter.reportLatency(Latencies.LOG_IN, loginLatencyNanos);
                 probeMetricsRecorder.recordActionDuration(loginServiceKey, ProbeMetricsRecorder.ACTION_REQUEST, loginLatencyNanos);
                 reporter.serviceIsOk(loginServiceKey);
                 loginSuccess = true;
@@ -170,6 +169,9 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
                 wsSession = openWsSession(apiKeyMode, loginJwt);
             } catch (ServiceFailureException e) {
                 reporter.serviceFailure(e.getServiceKey(), e);
+                if (MonitoredServiceKey.WS_SUBSCRIBE.equals(e.getServiceKey())) {
+                    reporter.serviceIsOk(MonitoredServiceKey.WS_CONNECT);
+                }
                 if (MonitoredServiceKey.WS_CONNECT.equals(e.getServiceKey())) {
                     probeMetricsRecorder.removeActionDuration(MonitoredServiceKey.WS, ProbeMetricsRecorder.ACTION_CONNECT);
                 }
@@ -458,6 +460,9 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
             try {
                 return connectAndSubscribe(AuthCmd.token(jwt));
             } catch (ServiceFailureException e) {
+                if (e.getCause() instanceof WsClient.ClosedException) {
+                    tbClient.clearImpersonatedJwt();
+                }
                 throw fallbackFailure(e.getServiceKey(), apiKeyFailure, e);
             }
         }

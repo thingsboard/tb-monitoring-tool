@@ -246,21 +246,32 @@ class ApiKeyExpiryMonitoringServiceTest {
     }
 
     @Test
-    void alreadyExpiredKey_sendsNotificationWithExpiredFlag() {
+    void onlyAnExpiredMatch_noNotification() {
         long sixHoursAgo = System.currentTimeMillis() - Duration.ofHours(6).toMillis();
         givenApiKeys(apiKeyInfo("tb-monitoring key", sixHoursAgo));
 
         service.checkApiKeyExpiry();
 
-        String notificationText = sentNotificationText();
-        assertThat(notificationText).contains("EXPIRED");
-        assertThat(notificationText).doesNotContain("expires in 0 day");
+        verify(notificationService, never()).sendNotification(any());
+    }
+
+    @Test
+    void staleExpiredDuplicateLeftEnabledAfterRotation_isIgnoredInFavourOfTheLiveKey() {
+        long sixHoursAgo = System.currentTimeMillis() - Duration.ofHours(6).toMillis();
+        long threeDaysAhead = System.currentTimeMillis() + Duration.ofDays(3).toMillis();
+        givenApiKeys(apiKeyInfo("tb-monitoring key", sixHoursAgo), apiKeyInfo("tb-monitoring key", threeDaysAhead));
+
+        service.checkApiKeyExpiry();
+
+        String text = sentNotificationText();
+        assertThat(text).doesNotContain("EXPIRED");
+        assertThat(text).contains("3 day");
     }
 
     @Test
     void unauthorizedFromGetUser_sendsExpiredNotification() {
-        // the only way real-world expiry is ever observed: the server rejects the very key that
-        // authenticates this call, before apiKeyInfo.isExpired() is ever reached
+        // the only way real-world expiry of the configured key is observed: the server rejects the
+        // very key that authenticates this call
         doThrow(HttpClientErrorException.create(HttpStatus.UNAUTHORIZED, "Unauthorized", null, null, null))
                 .when(tbClient).getUser();
 
