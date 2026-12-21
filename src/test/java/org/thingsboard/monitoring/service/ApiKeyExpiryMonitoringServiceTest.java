@@ -15,9 +15,14 @@
  */
 package org.thingsboard.monitoring.service;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.client.HttpClientErrorException;
@@ -87,6 +92,41 @@ class ApiKeyExpiryMonitoringServiceTest {
         ArgumentCaptor<Notification> notificationCaptor = ArgumentCaptor.forClass(Notification.class);
         verify(notificationService).sendNotification(notificationCaptor.capture());
         return notificationCaptor.getValue().getText();
+    }
+
+    private List<String> warningsLoggedBy(Runnable action) {
+        Logger logger = (Logger) LoggerFactory.getLogger(ApiKeyExpiryMonitoringService.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            action.run();
+        } finally {
+            logger.detachAppender(appender);
+        }
+        return appender.list.stream().filter(e -> e.getLevel() == Level.WARN).map(ILoggingEvent::getFormattedMessage).toList();
+    }
+
+    @Test
+    void validateConfig_apiKeyModeWithBlankDescription_warnsThatExpiryMonitoringIsDisabled() {
+        ReflectionTestUtils.setField(service, "apiKeyDescription", "");
+
+        List<String> warnings = warningsLoggedBy(() -> ReflectionTestUtils.invokeMethod(service, "validateConfig"));
+
+        assertThat(warnings).singleElement().asString().contains("api_key_description is not set");
+    }
+
+    @Test
+    void validateConfig_apiKeyModeWithDescription_logsNothing() {
+        assertThat(warningsLoggedBy(() -> ReflectionTestUtils.invokeMethod(service, "validateConfig"))).isEmpty();
+    }
+
+    @Test
+    void validateConfig_loginMode_logsNothing() {
+        doReturn(TbClient.AuthMode.LOGIN).when(tbClient).getAuthMode();
+        ReflectionTestUtils.setField(service, "apiKeyDescription", "");
+
+        assertThat(warningsLoggedBy(() -> ReflectionTestUtils.invokeMethod(service, "validateConfig"))).isEmpty();
     }
 
     @Test

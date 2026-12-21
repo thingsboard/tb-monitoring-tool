@@ -25,6 +25,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpClientErrorException;
 import org.thingsboard.common.util.JacksonUtil;
+import org.thingsboard.monitoring.data.cmd.AuthCmd;
 import org.thingsboard.monitoring.util.RestTemplateUtils;
 import org.thingsboard.rest.client.RestClient;
 import org.thingsboard.server.common.data.User;
@@ -87,8 +88,8 @@ public class TbClient extends RestClient {
         return authMode;
     }
 
-    public String getApiKey() {
-        return apiKey;
+    public AuthCmd apiKeyAuthCmd() {
+        return AuthCmd.apiKey(apiKey);
     }
 
     public User requireUser() {

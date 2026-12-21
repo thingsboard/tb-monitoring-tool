@@ -125,7 +125,7 @@ public class BaseMonitoringServiceProbeMetricsTest {
 
     private void givenApiKeyMode() throws Exception {
         when(tbClient.getAuthMode()).thenReturn(TbClient.AuthMode.API_KEY);
-        when(tbClient.getApiKey()).thenReturn("my-api-key");
+        when(tbClient.apiKeyAuthCmd()).thenReturn(AuthCmd.apiKey("my-api-key"));
         when(wsClient.waitForReply()).thenReturn(null);
     }
 

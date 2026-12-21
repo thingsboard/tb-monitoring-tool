@@ -15,9 +15,6 @@
  */
 package org.thingsboard.monitoring.client;
 
-import org.java_websocket.WebSocket;
-import org.java_websocket.handshake.ClientHandshake;
-import org.java_websocket.server.WebSocketServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -30,11 +27,7 @@ import org.thingsboard.monitoring.metrics.ProbeMetricsRecorder;
 import org.thingsboard.monitoring.service.MonitoringReporter;
 import org.thingsboard.monitoring.util.TbStopWatch;
 
-import java.net.InetSocketAddress;
 import java.net.URI;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -51,41 +44,16 @@ import static org.mockito.Mockito.verify;
 // rather than mocked, since WsClient.connectBlocking() is a real network call this factory owns.
 class WsClientFactoryTest {
 
-    private WebSocketServer server;
+    private RecordingWsServer server;
     private WsClientFactory factory;
-    private final BlockingQueue<String> received = new LinkedBlockingQueue<>();
     private MonitoringReporter reporter;
     private ProbeMetricsRecorder probeMetricsRecorder;
 
     @BeforeEach
     void setUp() throws Exception {
-        server = new WebSocketServer(new InetSocketAddress("localhost", 0)) {
-            @Override
-            public void onOpen(WebSocket conn, ClientHandshake handshake) {
-            }
-
-            @Override
-            public void onClose(WebSocket conn, int code, String reason, boolean remote) {
-            }
-
-            @Override
-            public void onMessage(WebSocket conn, String message) {
-                received.add(message);
-            }
-
-            @Override
-            public void onError(WebSocket conn, Exception ex) {
-            }
-
-            @Override
-            public void onStart() {
-            }
-        };
+        server = new RecordingWsServer();
         server.start();
-        // WebSocketServer binds asynchronously in onStart() - wait for the ephemeral port to be assigned
-        while (server.getPort() == 0) {
-            Thread.sleep(10);
-        }
+        server.awaitStart();
 
         reporter = mock(MonitoringReporter.class);
         probeMetricsRecorder = mock(ProbeMetricsRecorder.class);
@@ -120,9 +88,8 @@ class WsClientFactoryTest {
     @Test
     void createClient_sendsAuthCmdAsFirstMessage() throws Exception {
         try (WsClient client = factory.createClient(AuthCmd.apiKey("my-api-key"))) {
-            String first = received.poll(5, TimeUnit.SECONDS);
+            String first = server.awaitMessage();
 
-            assertThat(first).as("auth message received by the server").isNotNull();
             assertThat(JacksonUtil.fromString(first, CmdsWrapper.class).getAuthCmd().getApiKey()).isEqualTo("my-api-key");
         }
     }

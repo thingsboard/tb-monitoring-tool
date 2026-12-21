@@ -106,7 +106,7 @@ public class WsClient extends WebSocketClient implements AutoCloseable {
 
     @Override
     public void onClose(int code, String reason, boolean remote) {
-        this.closeInfo = " - WebSocket closed (code=" + code + ", reason=" + reason + ")";
+        this.closeInfo = "WebSocket closed (code=" + code + ", reason=" + reason + ")";
         updateLock.lock();
         try {
             if (reply != null) {
@@ -202,7 +202,7 @@ public class WsClient extends WebSocketClient implements AutoCloseable {
                 log.trace("Waited for reply");
                 List<JsonNode> lastMsgs = getLastMsgs();
                 if (lastMsgs.isEmpty() && closeInfo != null) {
-                    throw new ClosedException("WS closed before a reply arrived" + closeInfo);
+                    throw new ClosedException("WS closed before a reply arrived" + closeInfo());
                 }
                 return lastMsgs.isEmpty() ? null : lastMsgs.get(0);
             }
@@ -210,11 +210,11 @@ public class WsClient extends WebSocketClient implements AutoCloseable {
             log.debug("Failed to await reply", e);
         }
         log.trace("No reply arrived within {} ms", requestTimeoutMs);
-        throw new IllegalStateException("No WS reply arrived within " + requestTimeoutMs + " ms" + closeInfo());
+        throw new IllegalStateException("No WS reply arrived within " + requestTimeoutMs + " ms");
     }
 
     private String closeInfo() {
-        return closeInfo == null ? "" : closeInfo;
+        return closeInfo == null ? "" : " - " + closeInfo;
     }
 
     private List<JsonNode> getLastMsgs() {

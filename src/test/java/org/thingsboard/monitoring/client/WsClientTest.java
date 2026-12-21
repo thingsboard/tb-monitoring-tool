@@ -15,9 +15,6 @@
  */
 package org.thingsboard.monitoring.client;
 
-import org.java_websocket.WebSocket;
-import org.java_websocket.handshake.ClientHandshake;
-import org.java_websocket.server.WebSocketServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -31,16 +28,12 @@ import org.thingsboard.server.common.data.query.EntityData;
 import org.thingsboard.server.common.data.query.EntityKeyType;
 import org.thingsboard.server.common.data.query.TsValue;
 
-import java.net.InetSocketAddress;
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
-import java.util.function.BiConsumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -117,6 +110,42 @@ class WsClientTest {
         }).isInstanceOf(WsClient.ClosedException.class);
 
         assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofMillis(1500));
+    }
+
+    @Test
+    void realConnection_sendFailsForAnotherReason_throwsPlainIllegalStateExceptionWithCause() throws Exception {
+        WsClient client = connectRealClient();
+
+        assertThatThrownBy(() -> client.send((String) null))
+                .isExactlyInstanceOf(IllegalStateException.class)
+                .hasMessageStartingWith("Failed to send WS message")
+                .hasCauseInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void realConnection_noReplyWithinTimeout_throwsTimeoutWithoutCloseInfo() throws Exception {
+        server = new RecordingWsServer();
+        server.start();
+        server.awaitStart();
+        WsClient client = new WsClient(new URI("ws://localhost:" + server.getPort() + "/api/ws"), 200);
+        assertThat(client.connectBlocking(2000, TimeUnit.MILLISECONDS)).isTrue();
+        this.client = client;
+
+        client.send("{}");
+
+        assertThatThrownBy(client::waitForReply)
+                .isExactlyInstanceOf(IllegalStateException.class)
+                .hasMessage("No WS reply arrived within 200 ms");
+    }
+
+    @Test
+    void realConnection_closedBeforeAnyRequest_sendReportsCloseCodeAndReason() throws Exception {
+        WsClient client = connectRealClient();
+        client.closeBlocking();
+
+        assertThatThrownBy(() -> client.send("{}"))
+                .isInstanceOf(WsClient.ClosedException.class)
+                .hasMessageContaining("WebSocket closed (code=1000");
     }
 
     @Test
@@ -225,60 +254,6 @@ class WsClientTest {
         EntityDataUpdate update = new EntityDataUpdate();
         update.setUpdate(List.of(entityData));
         return JacksonUtil.toString(update);
-    }
-
-    private static class RecordingWsServer extends WebSocketServer {
-
-        private final BlockingQueue<String> received = new LinkedBlockingQueue<>();
-        private final BlockingQueue<Boolean> started = new LinkedBlockingQueue<>();
-        private volatile BiConsumer<WebSocket, String> onMessageHandler = (conn, message) -> {
-        };
-
-        RecordingWsServer() {
-            super(new InetSocketAddress("localhost", 0));
-        }
-
-        void onMessage(BiConsumer<WebSocket, String> handler) {
-            this.onMessageHandler = handler;
-        }
-
-        void awaitStart() throws InterruptedException {
-            if (started.poll(5, TimeUnit.SECONDS) == null) {
-                throw new IllegalStateException("Embedded WS server did not start in time");
-            }
-        }
-
-        String awaitMessage() throws InterruptedException {
-            String message = received.poll(5, TimeUnit.SECONDS);
-            if (message == null) {
-                throw new IllegalStateException("No message received by the embedded WS server in time");
-            }
-            return message;
-        }
-
-        @Override
-        public void onOpen(WebSocket conn, ClientHandshake handshake) {
-        }
-
-        @Override
-        public void onMessage(WebSocket conn, String message) {
-            received.add(message);
-            onMessageHandler.accept(conn, message);
-        }
-
-        @Override
-        public void onClose(WebSocket conn, int code, String reason, boolean remote) {
-        }
-
-        @Override
-        public void onError(WebSocket conn, Exception ex) {
-        }
-
-        @Override
-        public void onStart() {
-            started.add(true);
-        }
-
     }
 
 }

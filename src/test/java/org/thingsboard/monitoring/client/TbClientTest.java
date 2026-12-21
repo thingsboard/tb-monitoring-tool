@@ -25,6 +25,7 @@ import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestTemplate;
 import org.thingsboard.common.util.JacksonUtil;
+import org.thingsboard.monitoring.data.cmd.AuthCmd;
 import org.thingsboard.server.common.data.User;
 import org.thingsboard.server.common.data.id.AssetId;
 import org.thingsboard.server.common.data.id.UserId;
@@ -268,6 +269,44 @@ class TbClientTest {
         doReturn(Optional.empty()).when(client).getUserToken(any());
 
         assertThatIllegalStateException().isThrownBy(client::getImpersonatedJwt);
+    }
+
+    @Test
+    void apiKeyMode_init_validatesKeyWithoutLoggingIn() {
+        TbClient client = apiKeyClientWithUser();
+
+        ReflectionTestUtils.invokeMethod(client, "init");
+
+        verify(client).getUser();
+        verify(client, never()).login(anyString(), anyString());
+    }
+
+    @Test
+    void apiKeyMode_init_failsStartupWhenKeyIsRejected() {
+        TbClient client = apiKeyClient();
+        doReturn(Optional.empty()).when(client).getUser();
+
+        assertThatIllegalStateException().isThrownBy(() -> ReflectionTestUtils.invokeMethod(client, "init"));
+    }
+
+    @Test
+    void loginMode_init_logsInWithoutCheckingApiKey() {
+        TbClient client = spy(newClient("", "tenant@thingsboard.org", "tenant"));
+        doNothing().when(client).login("tenant@thingsboard.org", "tenant");
+        doReturn("jwt-token").when(client).getToken();
+
+        ReflectionTestUtils.invokeMethod(client, "init");
+
+        verify(client).login("tenant@thingsboard.org", "tenant");
+        verify(client, never()).getUser();
+    }
+
+    @Test
+    void apiKeyMode_apiKeyAuthCmd_carriesTheKeyAndNoToken() {
+        AuthCmd cmd = newClient("my-api-key").apiKeyAuthCmd();
+
+        assertThat(cmd.getApiKey()).isEqualTo("my-api-key");
+        assertThat(cmd.getToken()).isNull();
     }
 
     @Test

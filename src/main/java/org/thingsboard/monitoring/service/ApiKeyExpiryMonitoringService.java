@@ -53,14 +53,18 @@ public class ApiKeyExpiryMonitoringService {
 
     @PostConstruct
     private void validateConfig() {
-        if (tbClient.getAuthMode() == TbClient.AuthMode.API_KEY && StringUtils.isBlank(apiKeyDescription)) {
+        if (tbClient.getAuthMode() == TbClient.AuthMode.API_KEY && !enabled()) {
             log.warn("monitoring.rest.api_key_description is not set - API key expiry monitoring is disabled");
         }
     }
 
+    private boolean enabled() {
+        return tbClient.getAuthMode() == TbClient.AuthMode.API_KEY && StringUtils.isNotBlank(apiKeyDescription);
+    }
+
     @Scheduled(initialDelay = 1, fixedDelay = 24 * 60, timeUnit = TimeUnit.MINUTES)
     void checkApiKeyExpiry() {
-        if (tbClient.getAuthMode() != TbClient.AuthMode.API_KEY || StringUtils.isBlank(apiKeyDescription)) {
+        if (!enabled()) {
             return;
         }
         try {

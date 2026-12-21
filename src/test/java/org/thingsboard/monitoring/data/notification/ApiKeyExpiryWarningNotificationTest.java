@@ -22,7 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class ApiKeyExpiryWarningNotificationTest {
 
     @Test
-    void expiredFalse_generatesWarningMessageWithDaysCount() {
+    void expiringIn_generatesWarningMessageWithDaysCount() {
         ApiKeyExpiryWarningNotification notification = ApiKeyExpiryWarningNotification.expiringIn("my-api-key", 5);
 
         String text = notification.getText();
@@ -35,7 +35,7 @@ class ApiKeyExpiryWarningNotificationTest {
     }
 
     @Test
-    void expiredFalse_oneDayLeft_usesSingularDay() {
+    void expiringIn_oneDayLeft_usesSingularDay() {
         ApiKeyExpiryWarningNotification notification = ApiKeyExpiryWarningNotification.expiringIn("my-api-key", 1);
 
         assertThat(notification.getText())
@@ -57,7 +57,7 @@ class ApiKeyExpiryWarningNotificationTest {
     }
 
     @Test
-    void expiredTrue_generatesExpiredMessageWithoutDayCount() {
+    void expired_generatesExpiredMessageWithoutDayCount() {
         ApiKeyExpiryWarningNotification notification = ApiKeyExpiryWarningNotification.expired("my-api-key");
 
         String text = notification.getText();

@@ -138,6 +138,7 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
 
             boolean apiKeyMode = tbClient.getAuthMode() == TbClient.AuthMode.API_KEY;
             String loginServiceKey = apiKeyMode ? MonitoredServiceKey.API_KEY_CHECK : MonitoredServiceKey.LOGIN;
+            String loginLatencyKey = apiKeyMode ? Latencies.API_KEY_CHECK : Latencies.LOG_IN;
             String loginJwt = null;
             boolean loginSuccess = false;
             try {
@@ -148,7 +149,7 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
                     loginJwt = tbClient.logIn();
                 }
                 long loginLatencyNanos = stopWatch.getTime();
-                reporter.reportLatency(apiKeyMode ? Latencies.API_KEY_CHECK : Latencies.LOG_IN, loginLatencyNanos);
+                reporter.reportLatency(loginLatencyKey, loginLatencyNanos);
                 probeMetricsRecorder.recordActionDuration(loginServiceKey, ProbeMetricsRecorder.ACTION_REQUEST, loginLatencyNanos);
                 reporter.serviceIsOk(loginServiceKey);
                 loginSuccess = true;
@@ -442,7 +443,7 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
             return connectAndSubscribe(AuthCmd.token(loginJwt));
         }
         try {
-            return connectAndSubscribe(AuthCmd.apiKey(tbClient.getApiKey()));
+            return connectAndSubscribe(tbClient.apiKeyAuthCmd());
         } catch (ServiceFailureException apiKeyFailure) {
             if (!(apiKeyFailure.getCause() instanceof WsClient.ClosedException)) {
                 throw apiKeyFailure;
