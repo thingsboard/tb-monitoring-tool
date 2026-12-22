@@ -24,14 +24,24 @@ monitoring:
   rest:
     # Base REST API url, https://DOMAIN by default
     base_url: '${REST_BASE_URL:https://${monitoring.domain}}'
-    # Authentication username
+    # Authentication username (used unless api_key below is set)
     username: '${REST_AUTH_USERNAME:tenant@thingsboard.org}'
-    # Authentication password
+    # Authentication password (used unless api_key below is set)
     password: '${REST_AUTH_PASSWORD:tenant}'
+    # API key - create via POST /api/apiKey. Use instead of username/password for accounts with forced
+    # 2FA or password expiration, where a real login would false-alarm or fail. WS authenticates with
+    # the key directly (server 4.4+); older servers fall back to a JWT from GET /api/user/{id}/token
+    # (token access must be enabled), reissued shortly before it expires.
+    api_key: '${REST_AUTH_API_KEY:}'
+    # Description of the key to check for expiry (api_key only), exact match. Unset disables expiry monitoring.
+    api_key_description: '${REST_AUTH_API_KEY_DESCRIPTION:}'
+    # Days before expiration to start daily warning notifications (api_key only)
+    api_key_expiry_warning_days: '${REST_AUTH_API_KEY_EXPIRY_WARNING_DAYS:7}'
     # REST request timeout in milliseconds
     request_timeout_ms: '${REST_REQUEST_TIMEOUT_MS:5000}'
   ws:
-    # WebSocket url, wss://DOMAIN by default
+    # WebSocket url, wss://DOMAIN by default. BREAKING: every auth type now uses /api/ws with a
+    # message-based AuthCmd (server 3.6.2+), no fallback to the old ?token= endpoint.
     base_url: '${WS_BASE_URL:wss://${monitoring.domain}}'
     # WebSocket request timeout
     request_timeout_ms: '${WS_REQUEST_TIMEOUT_MS:3000}'

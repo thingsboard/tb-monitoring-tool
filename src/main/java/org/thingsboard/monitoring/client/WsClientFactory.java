@@ -23,6 +23,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.thingsboard.monitoring.data.Latencies;
 import org.thingsboard.monitoring.data.MonitoredServiceKey;
+import org.thingsboard.monitoring.data.cmd.AuthCmd;
 import org.thingsboard.monitoring.metrics.ProbeMetricsRecorder;
 import org.thingsboard.monitoring.service.MonitoringReporter;
 import org.thingsboard.monitoring.util.TbStopWatch;
@@ -42,18 +43,24 @@ public class WsClientFactory {
     @Value("${monitoring.ws.request_timeout_ms}")
     private int requestTimeoutMs;
 
-    public WsClient createClient(String accessToken) throws Exception {
-        URI uri = new URI(baseUrl + "/api/ws/plugins/telemetry?token=" + accessToken);
+    public WsClient createClient(AuthCmd authCmd) throws Exception {
+        URI uri = new URI(baseUrl + "/api/ws");
         stopWatch.start();
-        WsClient wsClient = new WsClient(uri, requestTimeoutMs);
-        if (baseUrl.startsWith("wss")) {
-            SSLContextBuilder builder = SSLContexts.custom();
-            builder.loadTrustMaterial(null, (TrustStrategy) (chain, authType) -> true);
-            wsClient.setSocketFactory(builder.build().getSocketFactory());
-        }
-        boolean connected = wsClient.connectBlocking(requestTimeoutMs, TimeUnit.MILLISECONDS);
-        if (!connected) {
-            throw new IllegalStateException("Failed to establish WS session");
+        WsClient wsClient = newWsClient(uri);
+        try {
+            if (baseUrl.startsWith("wss")) {
+                SSLContextBuilder builder = SSLContexts.custom();
+                builder.loadTrustMaterial(null, (TrustStrategy) (chain, authType) -> true);
+                wsClient.setSocketFactory(builder.build().getSocketFactory());
+            }
+            boolean connected = wsClient.connectBlocking(requestTimeoutMs, TimeUnit.MILLISECONDS);
+            if (!connected) {
+                throw new IllegalStateException("Failed to establish WS session");
+            }
+            wsClient.authenticate(authCmd);
+        } catch (Exception e) {
+            wsClient.close();
+            throw e;
         }
         // TbStopWatch.getTime() stops/resets internally, so it can only be called once here -
         // reuse the same value for both the latency report and the probe metric
@@ -61,6 +68,11 @@ public class WsClientFactory {
         monitoringReporter.reportLatency(Latencies.WS_CONNECT, connectLatencyNanos);
         probeMetricsRecorder.recordActionDuration(MonitoredServiceKey.WS, ProbeMetricsRecorder.ACTION_CONNECT, connectLatencyNanos);
         return wsClient;
+    }
+
+    // seam for tests
+    WsClient newWsClient(URI uri) {
+        return new WsClient(uri, requestTimeoutMs);
     }
 
 }

@@ -21,8 +21,12 @@ import org.thingsboard.server.common.data.query.EntityDataQuery;
 @Data
 public class EntityDataCmd {
 
+    // must match the server's @JsonSubTypes discriminator - not compile-checked
+    public static final String TYPE = "ENTITY_DATA";
+
     private int cmdId;
     private EntityDataQuery query;
     private LatestValueCmd latestCmd;
+    private final String type = TYPE;
 
 }
