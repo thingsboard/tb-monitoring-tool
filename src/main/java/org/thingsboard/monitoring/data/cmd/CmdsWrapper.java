@@ -15,13 +15,17 @@
  */
 package org.thingsboard.monitoring.data.cmd;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import lombok.Data;
 
 import java.util.List;
 
+// mirrors the server's WsCommandsWrapper; NON_NULL omits whichever of authCmd/cmds is unused
+@JsonInclude(JsonInclude.Include.NON_NULL)
 @Data
 public class CmdsWrapper {
 
-    private List<EntityDataCmd> entityDataCmds;
+    private AuthCmd authCmd;
+    private List<EntityDataCmd> cmds;
 
 }
