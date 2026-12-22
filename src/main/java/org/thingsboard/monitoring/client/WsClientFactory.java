@@ -55,7 +55,12 @@ public class WsClientFactory {
             }
             boolean connected = wsClient.connectBlocking(requestTimeoutMs, TimeUnit.MILLISECONDS);
             if (!connected) {
-                throw new IllegalStateException("Failed to establish WS session");
+                // no close info yet: the attempt timed out
+                String closeInfo = wsClient.closeInfo();
+                wsClient.abort();
+                throw new IllegalStateException(closeInfo.isEmpty()
+                        ? "Failed to establish WS session within " + requestTimeoutMs + " ms"
+                        : "Failed to establish WS session" + closeInfo);
             }
             wsClient.authenticate(authCmd);
         } catch (Exception e) {

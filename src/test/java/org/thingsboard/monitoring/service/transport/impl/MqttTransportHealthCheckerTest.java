@@ -16,6 +16,7 @@
 package org.thingsboard.monitoring.service.transport.impl;
 
 import org.eclipse.paho.client.mqttv3.MqttClient;
+import org.eclipse.paho.client.mqttv3.MqttException;
 import org.eclipse.paho.client.mqttv3.MqttMessage;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -24,8 +25,12 @@ import org.thingsboard.monitoring.config.transport.MqttTransportMonitoringConfig
 import org.thingsboard.monitoring.config.transport.TransportMonitoringTarget;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
 public class MqttTransportHealthCheckerTest {
@@ -58,6 +63,45 @@ public class MqttTransportHealthCheckerTest {
         ArgumentCaptor<MqttMessage> captor = ArgumentCaptor.forClass(MqttMessage.class);
         verify(mqttClient).publish(anyString(), captor.capture());
         assertThat(captor.getValue().getQos()).isEqualTo(0);
+    }
+
+    // a silently dropped connection still reports isConnected(), so initClient() alone would keep reusing it
+    @Test
+    public void failedPublish_dropsClientWithoutQuiesce() throws Exception {
+        MqttTransportMonitoringConfig config = new MqttTransportMonitoringConfig();
+        config.setQos(1);
+        config.setRequestTimeoutMs(4000);
+        MqttTransportHealthChecker checker = new MqttTransportHealthChecker(config, new TransportMonitoringTarget());
+        MqttClient mqttClient = mock(MqttClient.class);
+        MqttException timeout = new MqttException(MqttException.REASON_CODE_CLIENT_TIMEOUT);
+        doThrow(timeout).when(mqttClient).publish(anyString(), any(MqttMessage.class));
+        ReflectionTestUtils.setField(checker, "mqttClient", mqttClient);
+
+        assertThatThrownBy(() -> checker.sendTestPayload("{}")).isSameAs(timeout);
+
+        assertThat(ReflectionTestUtils.getField(checker, "mqttClient")).isNull();
+        verify(mqttClient).disconnectForcibly(0, 4000);
+        verify(mqttClient).close();
+        verify(mqttClient, never()).disconnect();
+    }
+
+    @Test
+    public void failedPublish_failedCleanup_reportsThePublishError() throws Exception {
+        MqttTransportMonitoringConfig config = new MqttTransportMonitoringConfig();
+        config.setQos(1);
+        config.setRequestTimeoutMs(4000);
+        MqttTransportHealthChecker checker = new MqttTransportHealthChecker(config, new TransportMonitoringTarget());
+        MqttClient mqttClient = mock(MqttClient.class);
+        MqttException timeout = new MqttException(MqttException.REASON_CODE_CLIENT_TIMEOUT);
+        MqttException cleanupError = new MqttException(MqttException.REASON_CODE_CLIENT_EXCEPTION);
+        doThrow(timeout).when(mqttClient).publish(anyString(), any(MqttMessage.class));
+        doThrow(cleanupError).when(mqttClient).disconnectForcibly(0, 4000);
+        ReflectionTestUtils.setField(checker, "mqttClient", mqttClient);
+
+        assertThatThrownBy(() -> checker.sendTestPayload("{}")).isSameAs(timeout).hasSuppressedException(cleanupError);
+
+        assertThat(ReflectionTestUtils.getField(checker, "mqttClient")).isNull();
+        verify(mqttClient).close();
     }
 
 }

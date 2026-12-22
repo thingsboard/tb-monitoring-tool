@@ -18,17 +18,24 @@ package org.thingsboard.monitoring.service.integration.impl;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.eclipse.paho.client.mqttv3.MqttClient;
+import org.eclipse.paho.client.mqttv3.MqttException;
 import org.eclipse.paho.client.mqttv3.MqttMessage;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.thingsboard.common.util.JacksonUtil;
 import org.thingsboard.monitoring.config.integration.IntegrationMonitoringTarget;
 import org.thingsboard.monitoring.config.integration.MqttIntegrationMonitoringConfig;
 import org.thingsboard.server.common.data.integration.Integration;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
 // Pins down the part of MqttIntegrationHealthChecker that's specific to it (parsing topic/qos out
@@ -88,6 +95,51 @@ class MqttIntegrationHealthCheckerTest {
         ArgumentCaptor<MqttMessage> messageCaptor = ArgumentCaptor.forClass(MqttMessage.class);
         verify(mockClient).publish(eq("monitoring/abc-123"), messageCaptor.capture());
         assertThat(messageCaptor.getValue().getQos()).isEqualTo(1);
+    }
+
+    // a silently dropped connection still reports isConnected(), so initClient() alone would keep reusing it
+    @Test
+    void failedPublish_dropsClientWithoutQuiesce() throws Exception {
+        MqttIntegrationMonitoringConfig config = new MqttIntegrationMonitoringConfig();
+        config.setRequestTimeoutMs(4000);
+        IntegrationMonitoringTarget target = new IntegrationMonitoringTarget();
+        target.setBaseUrl("tcp://broker.example.com:1883");
+        target.setIntegration(integrationWithTopicFilter("monitoring/abc-123", 1, "monitor"));
+
+        MqttClient mockClient = mock(MqttClient.class);
+        MqttException timeout = new MqttException(MqttException.REASON_CODE_CLIENT_TIMEOUT);
+        doThrow(timeout).when(mockClient).publish(anyString(), any(MqttMessage.class));
+        MqttIntegrationHealthChecker checker = checkerWithMockClient(config, target, mockClient);
+
+        checker.initClient();
+        assertThatThrownBy(() -> checker.sendTestPayload("test-payload")).isSameAs(timeout);
+
+        assertThat(ReflectionTestUtils.getField(checker, "mqttClient")).isNull();
+        verify(mockClient).disconnectForcibly(0, 4000);
+        verify(mockClient).close();
+        verify(mockClient, never()).disconnect();
+    }
+
+    @Test
+    void failedPublish_failedCleanup_reportsThePublishError() throws Exception {
+        MqttIntegrationMonitoringConfig config = new MqttIntegrationMonitoringConfig();
+        config.setRequestTimeoutMs(4000);
+        IntegrationMonitoringTarget target = new IntegrationMonitoringTarget();
+        target.setBaseUrl("tcp://broker.example.com:1883");
+        target.setIntegration(integrationWithTopicFilter("monitoring/abc-123", 1, "monitor"));
+
+        MqttClient mockClient = mock(MqttClient.class);
+        MqttException timeout = new MqttException(MqttException.REASON_CODE_CLIENT_TIMEOUT);
+        MqttException cleanupError = new MqttException(MqttException.REASON_CODE_CLIENT_EXCEPTION);
+        doThrow(timeout).when(mockClient).publish(anyString(), any(MqttMessage.class));
+        doThrow(cleanupError).when(mockClient).disconnectForcibly(0, 4000);
+        MqttIntegrationHealthChecker checker = checkerWithMockClient(config, target, mockClient);
+
+        checker.initClient();
+        assertThatThrownBy(() -> checker.sendTestPayload("test-payload")).isSameAs(timeout).hasSuppressedException(cleanupError);
+
+        assertThat(ReflectionTestUtils.getField(checker, "mqttClient")).isNull();
+        verify(mockClient).close();
     }
 
     private static Integration integrationWithTopicFilter(String filter, int qos, String username) {

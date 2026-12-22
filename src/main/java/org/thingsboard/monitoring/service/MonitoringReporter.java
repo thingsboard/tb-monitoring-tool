@@ -105,12 +105,14 @@ public class MonitoringReporter {
     }
 
     public void serviceFailure(Object serviceKey, Throwable error) {
-        if (log.isDebugEnabled()) {
-            log.error("[{}] Error occurred", serviceKey, error);
-        }
         int failuresCount = failuresCounters.computeIfAbsent(serviceKey, k -> new AtomicInteger()).incrementAndGet();
         ServiceFailureNotification notification = new ServiceFailureNotification(serviceKey, error, failuresCount);
-        log.error(notification.getText());
+        // stack trace once per failure streak (every time on DEBUG) - the text alone can't place an unexpected exception
+        if (failuresCount == 1 || log.isDebugEnabled()) {
+            log.error(notification.getText(), error);
+        } else {
+            log.error(notification.getText());
+        }
         if (failuresCount == failuresThreshold || (repeatedFailureNotification != 0 && failuresCount % repeatedFailureNotification == 0)) {
             notificationService.sendNotification(notification);
         }

@@ -17,6 +17,7 @@ package org.thingsboard.monitoring.service.transport.impl;
 
 import lombok.extern.slf4j.Slf4j;
 import org.eclipse.paho.client.mqttv3.MqttClient;
+import org.eclipse.paho.client.mqttv3.MqttException;
 import org.springframework.beans.factory.config.ConfigurableBeanFactory;
 import org.springframework.context.annotation.Scope;
 import org.springframework.stereotype.Component;
@@ -50,20 +51,35 @@ public class MqttTransportHealthChecker extends TransportHealthChecker<MqttTrans
 
     @Override
     protected void sendTestPayload(String payload) throws Exception {
-        mqttClient.publish(DEVICE_TELEMETRY_TOPIC, MqttUtils.message(payload, config.getQos()));
+        publish(payload, config.getQos());
     }
 
     @Override
     protected void sendAcceptedTestPayload(String payload) throws Exception {
         // force QoS 1 - at QoS 0 publish() never confirms broker receipt, defeating this fallback's purpose
-        mqttClient.publish(DEVICE_TELEMETRY_TOPIC, MqttUtils.message(payload, 1));
+        publish(payload, 1);
+    }
+
+    private void publish(String payload, int qos) throws Exception {
+        try {
+            mqttClient.publish(DEVICE_TELEMETRY_TOPIC, MqttUtils.message(payload, qos));
+        } catch (MqttException e) {
+            // start over next time - a silently dropped connection stays isConnected() until keepalive notices it
+            try {
+                destroyClient();
+            } catch (Exception cleanupError) {
+                e.addSuppressed(cleanupError);
+            }
+            throw e;
+        }
     }
 
     @Override
     protected void destroyClient() throws Exception {
         if (mqttClient != null) {
-            mqttClient.disconnect();
+            MqttClient client = mqttClient;
             mqttClient = null;
+            MqttUtils.closeForcibly(client, config.getRequestTimeoutMs());
             log.info("Disconnected MQTT client");
         }
     }

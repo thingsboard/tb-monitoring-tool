@@ -18,6 +18,7 @@ package org.thingsboard.monitoring.service.integration.impl;
 import com.fasterxml.jackson.databind.JsonNode;
 import lombok.extern.slf4j.Slf4j;
 import org.eclipse.paho.client.mqttv3.MqttClient;
+import org.eclipse.paho.client.mqttv3.MqttException;
 import org.springframework.beans.factory.config.ConfigurableBeanFactory;
 import org.springframework.context.annotation.Scope;
 import org.springframework.stereotype.Component;
@@ -75,14 +76,25 @@ public class MqttIntegrationHealthChecker extends IntegrationHealthChecker<MqttI
     }
 
     private void publish(String payload, int qos) throws Exception {
-        mqttClient.publish(topic, MqttUtils.message(payload, qos));
+        try {
+            mqttClient.publish(topic, MqttUtils.message(payload, qos));
+        } catch (MqttException e) {
+            // start over next time - a silently dropped connection stays isConnected() until keepalive notices it
+            try {
+                destroyClient();
+            } catch (Exception cleanupError) {
+                e.addSuppressed(cleanupError);
+            }
+            throw e;
+        }
     }
 
     @Override
     protected void destroyClient() throws Exception {
         if (mqttClient != null) {
-            mqttClient.disconnect();
+            MqttClient client = mqttClient;
             mqttClient = null;
+            MqttUtils.closeForcibly(client, config.getRequestTimeoutMs());
             log.info("Disconnected MQTT client");
         }
     }

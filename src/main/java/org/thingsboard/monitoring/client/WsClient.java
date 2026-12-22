@@ -21,6 +21,7 @@ import org.apache.commons.lang3.RandomUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.java_websocket.client.WebSocketClient;
 import org.java_websocket.exceptions.WebsocketNotConnectedException;
+import org.java_websocket.framing.CloseFrame;
 import org.java_websocket.handshake.ServerHandshake;
 import org.thingsboard.common.util.JacksonUtil;
 import org.thingsboard.monitoring.data.cmd.AuthCmd;
@@ -36,6 +37,8 @@ import org.thingsboard.server.common.data.query.EntityKeyType;
 import org.thingsboard.server.common.data.query.EntityListFilter;
 
 import javax.net.ssl.SSLParameters;
+import java.io.IOException;
+import java.net.Socket;
 import java.net.URI;
 import java.nio.channels.NotYetConnectedException;
 import java.util.ArrayList;
@@ -121,7 +124,22 @@ public class WsClient extends WebSocketClient implements AutoCloseable {
 
     @Override
     public void onError(Exception e) {
+        // after abort(), the background connect attempt failing on its closed socket isn't a new error
+        if (isClosed()) {
+            log.debug("WebSocket client error after close:", e);
+            return;
+        }
         log.error("WebSocket client error:", e);
+    }
+
+    // connectBlocking() leaves a timed-out attempt running in the background, and it can still open a
+    // session later that nothing ever closes - closing the socket stops both connect and handshake
+    public void abort() throws IOException {
+        closeConnection(CloseFrame.NEVER_CONNECTED, "aborted");
+        Socket socket = getSocket();
+        if (socket != null) {
+            socket.close();
+        }
     }
 
     public void registerWaitForUpdates(int count) {
@@ -214,7 +232,7 @@ public class WsClient extends WebSocketClient implements AutoCloseable {
         throw new IllegalStateException("No WS reply arrived within " + requestTimeoutMs + " ms");
     }
 
-    private String closeInfo() {
+    String closeInfo() {
         return closeInfo == null ? "" : " - " + closeInfo;
     }
 

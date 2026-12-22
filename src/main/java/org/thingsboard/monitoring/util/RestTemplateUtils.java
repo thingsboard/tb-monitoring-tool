@@ -15,6 +15,7 @@
  */
 package org.thingsboard.monitoring.util;
 
+import org.springframework.boot.http.client.ClientHttpRequestFactoryBuilder;
 import org.springframework.boot.web.client.RestTemplateBuilder;
 import org.springframework.web.client.RestTemplate;
 
@@ -24,6 +25,11 @@ public class RestTemplateUtils {
 
     public static RestTemplate build(int requestTimeoutMs) {
         return new RestTemplateBuilder()
+                // No keep-alive: a pooled connection silently dropped in between (LB target/node removed) only
+                // fails after a full read timeout - a false one-cycle failure. Set on the HttpClient rather than
+                // as a "Connection: close" header, since RestClient's login RestTemplate shares only the factory.
+                .requestFactoryBuilder(ClientHttpRequestFactoryBuilder.httpComponents()
+                        .withHttpClientCustomizer(builder -> builder.setConnectionReuseStrategy((request, response, context) -> false)))
                 .connectTimeout(Duration.ofMillis(requestTimeoutMs))
                 .readTimeout(Duration.ofMillis(requestTimeoutMs))
                 .build();

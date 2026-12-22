@@ -15,9 +15,15 @@
  */
 package org.thingsboard.monitoring.util;
 
+import org.eclipse.paho.client.mqttv3.MqttClient;
+import org.eclipse.paho.client.mqttv3.MqttException;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 
 class MqttUtilsTest {
 
@@ -44,6 +50,17 @@ class MqttUtilsTest {
 
         assertThat(new String(message.getPayload())).isEqualTo("hello");
         assertThat(message.getQos()).isEqualTo(1);
+    }
+
+    @Test
+    void closeForcibly_closesEvenIfDisconnectFails() throws Exception {
+        MqttClient client = mock(MqttClient.class);
+        MqttException disconnectError = new MqttException(MqttException.REASON_CODE_CLIENT_EXCEPTION);
+        doThrow(disconnectError).when(client).disconnectForcibly(0, 4000);
+
+        assertThatThrownBy(() -> MqttUtils.closeForcibly(client, 4000)).isSameAs(disconnectError);
+
+        verify(client).close();
     }
 
 }
