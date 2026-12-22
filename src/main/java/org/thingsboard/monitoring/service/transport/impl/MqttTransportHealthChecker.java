@@ -65,7 +65,11 @@ public class MqttTransportHealthChecker extends TransportHealthChecker<MqttTrans
             mqttClient.publish(DEVICE_TELEMETRY_TOPIC, MqttUtils.message(payload, qos));
         } catch (MqttException e) {
             // start over next time - a silently dropped connection stays isConnected() until keepalive notices it
-            destroyClient();
+            try {
+                destroyClient();
+            } catch (Exception cleanupError) {
+                e.addSuppressed(cleanupError);
+            }
             throw e;
         }
     }

@@ -56,8 +56,11 @@ public class MqttUtils {
 
     // no quiesce: disconnect() first waits up to 30 s for in-flight publishes, which never complete on a dead connection
     public static void closeForcibly(MqttClient client, int requestTimeoutMs) throws MqttException {
-        client.disconnectForcibly(0, requestTimeoutMs);
-        client.close();
+        try {
+            client.disconnectForcibly(0, requestTimeoutMs);
+        } finally {
+            client.close();
+        }
     }
 
 }

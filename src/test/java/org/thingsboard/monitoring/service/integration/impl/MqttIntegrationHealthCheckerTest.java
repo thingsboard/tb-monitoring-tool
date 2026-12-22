@@ -120,6 +120,28 @@ class MqttIntegrationHealthCheckerTest {
         verify(mockClient, never()).disconnect();
     }
 
+    @Test
+    void failedPublish_failedCleanup_reportsThePublishError() throws Exception {
+        MqttIntegrationMonitoringConfig config = new MqttIntegrationMonitoringConfig();
+        config.setRequestTimeoutMs(4000);
+        IntegrationMonitoringTarget target = new IntegrationMonitoringTarget();
+        target.setBaseUrl("tcp://broker.example.com:1883");
+        target.setIntegration(integrationWithTopicFilter("monitoring/abc-123", 1, "monitor"));
+
+        MqttClient mockClient = mock(MqttClient.class);
+        MqttException timeout = new MqttException(MqttException.REASON_CODE_CLIENT_TIMEOUT);
+        MqttException cleanupError = new MqttException(MqttException.REASON_CODE_CLIENT_EXCEPTION);
+        doThrow(timeout).when(mockClient).publish(anyString(), any(MqttMessage.class));
+        doThrow(cleanupError).when(mockClient).disconnectForcibly(0, 4000);
+        MqttIntegrationHealthChecker checker = checkerWithMockClient(config, target, mockClient);
+
+        checker.initClient();
+        assertThatThrownBy(() -> checker.sendTestPayload("test-payload")).isSameAs(timeout).hasSuppressedException(cleanupError);
+
+        assertThat(ReflectionTestUtils.getField(checker, "mqttClient")).isNull();
+        verify(mockClient).close();
+    }
+
     private static Integration integrationWithTopicFilter(String filter, int qos, String username) {
         ObjectNode credentials = JacksonUtil.newObjectNode().put("username", username);
         ObjectNode clientConfiguration = JacksonUtil.newObjectNode();

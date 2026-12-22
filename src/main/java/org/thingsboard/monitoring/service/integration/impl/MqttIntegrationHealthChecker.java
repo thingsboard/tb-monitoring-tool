@@ -80,7 +80,11 @@ public class MqttIntegrationHealthChecker extends IntegrationHealthChecker<MqttI
             mqttClient.publish(topic, MqttUtils.message(payload, qos));
         } catch (MqttException e) {
             // start over next time - a silently dropped connection stays isConnected() until keepalive notices it
-            destroyClient();
+            try {
+                destroyClient();
+            } catch (Exception cleanupError) {
+                e.addSuppressed(cleanupError);
+            }
             throw e;
         }
     }

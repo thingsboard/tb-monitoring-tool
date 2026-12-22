@@ -21,6 +21,9 @@
 
 FROM thingsboard/openjdk25:trixie-slim
 
+# the JIT otherwise drops the message and stack trace of recurring exceptions, leaving their alerts empty
+ENV JAVA_OPTS="-XX:-OmitStackTraceInFastThrow"
+
 COPY target/tb-monitoring-*.jar /app/tb-monitoring.jar
 COPY docker/start-tb-monitoring.sh /usr/bin/start-tb-monitoring.sh
 RUN chmod +x /usr/bin/start-tb-monitoring.sh

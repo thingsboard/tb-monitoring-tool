@@ -85,4 +85,23 @@ public class MqttTransportHealthCheckerTest {
         verify(mqttClient, never()).disconnect();
     }
 
+    @Test
+    public void failedPublish_failedCleanup_reportsThePublishError() throws Exception {
+        MqttTransportMonitoringConfig config = new MqttTransportMonitoringConfig();
+        config.setQos(1);
+        config.setRequestTimeoutMs(4000);
+        MqttTransportHealthChecker checker = new MqttTransportHealthChecker(config, new TransportMonitoringTarget());
+        MqttClient mqttClient = mock(MqttClient.class);
+        MqttException timeout = new MqttException(MqttException.REASON_CODE_CLIENT_TIMEOUT);
+        MqttException cleanupError = new MqttException(MqttException.REASON_CODE_CLIENT_EXCEPTION);
+        doThrow(timeout).when(mqttClient).publish(anyString(), any(MqttMessage.class));
+        doThrow(cleanupError).when(mqttClient).disconnectForcibly(0, 4000);
+        ReflectionTestUtils.setField(checker, "mqttClient", mqttClient);
+
+        assertThatThrownBy(() -> checker.sendTestPayload("{}")).isSameAs(timeout).hasSuppressedException(cleanupError);
+
+        assertThat(ReflectionTestUtils.getField(checker, "mqttClient")).isNull();
+        verify(mqttClient).close();
+    }
+
 }
