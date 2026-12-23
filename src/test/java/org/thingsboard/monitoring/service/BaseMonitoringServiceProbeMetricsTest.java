@@ -17,6 +17,8 @@ package org.thingsboard.monitoring.service;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.springframework.context.annotation.CommonAnnotationBeanPostProcessor;
@@ -63,7 +65,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
@@ -82,6 +83,7 @@ public class BaseMonitoringServiceProbeMetricsTest {
     private TestMonitoringService service;
     private WsClient wsClient;
     private BaseHealthChecker<TransportMonitoringConfig, TransportMonitoringTarget> healthChecker;
+    private final List<Long> delays = new LinkedList<>();
     private Queue<Runnable> scheduledTasks;
     private ScheduledExecutorService scheduler;
 
@@ -106,6 +108,7 @@ public class BaseMonitoringServiceProbeMetricsTest {
         scheduledTasks = new LinkedList<>();
         doAnswer(inv -> {
             scheduledTasks.add(inv.getArgument(0));
+            delays.add(inv.getArgument(1));
             return null;
         }).when(scheduler).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS));
         ReflectionTestUtils.setField(service, "scheduler", scheduler);
@@ -255,7 +258,7 @@ public class BaseMonitoringServiceProbeMetricsTest {
         givenApiKeyMode();
         when(tbClient.requireUser()).thenThrow(new IllegalStateException("API key authentication failed"));
 
-        service.runChecks();
+        runChecksAndDrainProbes(1);
 
         verify(reporter).serviceFailure(eq(MonitoredServiceKey.API_KEY_CHECK), any());
         verify(probeMetricsRecorder).recordProbe(eq(MonitoredServiceKey.API_KEY_CHECK), eq(false));
@@ -448,7 +451,7 @@ public class BaseMonitoringServiceProbeMetricsTest {
     public void loginFailure_checksTransportAcceptance() throws Exception {
         givenLoginFails();
 
-        service.runChecks();
+        runChecksAndDrainProbes(1);
 
         verify(healthChecker).checkAccepted();
     }
@@ -458,7 +461,7 @@ public class BaseMonitoringServiceProbeMetricsTest {
         // removeAcceptedProbe (in either Removal mode) must never precede the fallback check on the failure path
         givenLoginFails();
 
-        service.runChecks();
+        runChecksAndDrainProbes(1);
 
         verify(probeMetricsRecorder, never()).removeAcceptedProbe(any(), any());
     }
@@ -506,7 +509,7 @@ public class BaseMonitoringServiceProbeMetricsTest {
     public void wsConnectFailure_checksTransportAcceptance() throws Exception {
         givenWsConnectFails();
 
-        service.runChecks();
+        runChecksAndDrainProbes(1);
 
         verify(healthChecker).checkAccepted();
     }
@@ -515,7 +518,7 @@ public class BaseMonitoringServiceProbeMetricsTest {
     public void wsConnectFailure_neverRemovesAcceptedProbeBeforeFallbackRuns() throws Exception {
         givenWsConnectFails();
 
-        service.runChecks();
+        runChecksAndDrainProbes(1);
 
         verify(probeMetricsRecorder, never()).removeAcceptedProbe(any(), any());
     }
@@ -553,7 +556,7 @@ public class BaseMonitoringServiceProbeMetricsTest {
     public void wsSubscribeFailure_checksTransportAcceptance() throws Exception {
         givenWsSubscribeFails();
 
-        service.runChecks();
+        runChecksAndDrainProbes(1);
 
         verify(healthChecker).checkAccepted();
     }
@@ -562,7 +565,7 @@ public class BaseMonitoringServiceProbeMetricsTest {
     public void wsSubscribeFailure_neverRemovesAcceptedProbeBeforeFallbackRuns() throws Exception {
         givenWsSubscribeFails();
 
-        service.runChecks();
+        runChecksAndDrainProbes(1);
 
         verify(probeMetricsRecorder, never()).removeAcceptedProbe(any(), any());
     }
@@ -680,13 +683,9 @@ public class BaseMonitoringServiceProbeMetricsTest {
         verify(reporter).serviceIsOk(argThat(key -> key.toString().equals(firstInfo + " (DNS)")));
     }
 
-    @Test
-    public void reconcileAssociates_decommissionedAssociate_removesItsMetricsUnconditionally() throws Exception {
-        // reconcileAssociates() must call removeProbe/removeAcceptedProbe with Removal.PERMANENT, not
-        // STALE_THIS_CYCLE: a decommissioned associate can have completed its own check() (via the
-        // real BaseHealthChecker, covered separately by BaseHealthCheckerProbeMetricsTest) and
-        // recorded fresh data earlier this very cycle - its metric must still be removed for good,
-        // not silently kept alive by the same-cycle freshness guard that STALE_THIS_CYCLE applies.
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void reconcileAssociates_retiresDeviceEvenWhenClientCleanupFails(boolean cleanupFails) throws Exception {
         TransportMonitoringTarget target = new TransportMonitoringTarget();
         target.setCheckDomainIps(true);
         target.setBaseUrl("tcp://127.0.0.1:1883"); // IP literal - deterministic, no real DNS lookup
@@ -700,12 +699,16 @@ public class BaseMonitoringServiceProbeMetricsTest {
                 mock(BaseHealthChecker.class);
         Object decommissionedInfo = new Object();
         when(decommissioned.getCachedInfo()).thenReturn(decommissionedInfo);
-        // stopHealthChecker() reads getTarget().getDeviceId() on whichever checker it's given - now that
-        // it's fixed to stop the retired ASSOCIATE (not the parent healthChecker), that's decommissioned's
-        // own target, so it needs the same device stub healthChecker's target got above.
         TransportMonitoringTarget decommissionedTarget = new TransportMonitoringTarget();
         decommissionedTarget.setDevice(new org.thingsboard.monitoring.config.DeviceConfig());
+        UUID deviceId = UUID.randomUUID();
+        decommissionedTarget.getDevice().setId(deviceId.toString());
+        List<UUID> devices = new LinkedList<>(List.of(deviceId));
+        ReflectionTestUtils.setField(service, "devices", devices);
         when(decommissioned.getTarget()).thenReturn(decommissionedTarget);
+        if (cleanupFails) {
+            doThrow(new IllegalStateException("disconnect failed")).when(decommissioned).destroyClient();
+        }
 
         TransportMonitoringTarget currentTarget = new TransportMonitoringTarget();
         when(current.getTarget()).thenReturn(currentTarget);
@@ -722,11 +725,8 @@ public class BaseMonitoringServiceProbeMetricsTest {
 
         verify(probeMetricsRecorder).removeProbe(eq(decommissionedInfo), eq(ProbeMetricsRecorder.Removal.PERMANENT));
         verify(probeMetricsRecorder).removeAcceptedProbe(eq(decommissionedInfo), eq(ProbeMetricsRecorder.Removal.PERMANENT));
-        // removeAcceptedProbe(decommissionedInfo, STALE_THIS_CYCLE) legitimately also fires here, from the
-        // unconditional per-cycle accepted-fallback sweep over all associates (see
-        // successfulRun_removesAcceptedProbeForAssociatesToo) - unrelated to decommissioning, so it's
-        // not asserted against here. removeProbe(..., STALE_THIS_CYCLE) never applies to an associate on
-        // a successful run though, so that one is safe to assert against.
+        assertThat(associates).doesNotContainValue(decommissioned);
+        assertThat(devices).doesNotContain(deviceId);
         verify(probeMetricsRecorder, never()).removeProbe(eq(decommissionedInfo), eq(ProbeMetricsRecorder.Removal.STALE_THIS_CYCLE));
         // the fix under test: stopHealthChecker()-equivalent behavior (destroyClient()) must be invoked
         // on the retired ASSOCIATE, never on the parent healthChecker or the still-current associate
@@ -900,30 +900,41 @@ public class BaseMonitoringServiceProbeMetricsTest {
     }
 
     @Test
-    public void scheduleNextCycle_anchorsOnCycleStart_notCycleEnd() throws Exception {
-        // regression test: the next cycle's delay must be monitoringRateMs MINUS how long this cycle
-        // already took (floored at one probe-interval), not a flat monitoringRateMs measured from
-        // when the chain finishes - otherwise the effective period nearly doubles
-        BaseHealthChecker<TransportMonitoringConfig, TransportMonitoringTarget> secondChecker = mock(BaseHealthChecker.class);
-        when(secondChecker.getTarget()).thenReturn(new TransportMonitoringTarget());
-        List<BaseHealthChecker<TransportMonitoringConfig, TransportMonitoringTarget>> healthCheckers =
-                (List) ReflectionTestUtils.getField(service, "healthCheckers");
-        healthCheckers.add(secondChecker); // 2 flattened entries -> probeIntervalMs = 60000 / 2 = 30000
-
+    public void finalReportingFailure_closesOnceAndSchedulesOneCycle() throws Exception {
         givenHealthyLoginAndWs();
+        doThrow(new IllegalStateException("reporting failed")).when(reporter).serviceIsOk(MonitoredServiceKey.GENERAL);
+
+        runChecksAndDrainProbes(1);
+
+        verify(wsClient).close();
+        assertThat(scheduledTasks).hasSize(1);
+    }
+
+    private void runSlotAt(long elapsedMs) {
+        ReflectionTestUtils.setField(service, "cycleStartNanos", System.nanoTime() - TimeUnit.MILLISECONDS.toNanos(elapsedMs));
+        scheduledTasks.remove().run();
+    }
+
+    @Test
+    public void fallback_spacesTargetsAndAssociatesWithoutRunningEdqs() throws Exception {
+        givenLoginFails();
+        ReflectionTestUtils.setField(service, "checkEdqs", true);
+        BaseHealthChecker<TransportMonitoringConfig, TransportMonitoringTarget> associate = mock(BaseHealthChecker.class);
+        when(healthChecker.getAssociates()).thenReturn(Map.of("associate-url", associate));
+
         service.runChecks();
-
-        // simulate the chain having already consumed 20s of wall-clock time since the cycle started
-        ReflectionTestUtils.setField(service, "cycleStartMs", System.currentTimeMillis() - 20000);
-        scheduledTasks.poll().run(); // first probe
-        scheduledTasks.poll().run(); // second probe -> finishCycle() -> scheduleNextCycle()
-
-        ArgumentCaptor<Long> delayCaptor = ArgumentCaptor.forClass(Long.class);
-        verify(scheduler, atLeastOnce()).schedule(any(Runnable.class), delayCaptor.capture(), eq(TimeUnit.MILLISECONDS));
-        long nextCycleDelayMs = delayCaptor.getAllValues().get(delayCaptor.getAllValues().size() - 1);
-
-        assertThat(nextCycleDelayMs).isLessThan(50000L); // well under a flat 60000ms
-        assertThat(nextCycleDelayMs).isGreaterThanOrEqualTo(30000L); // never less than one probe-interval of headroom
+        verify(healthChecker, never()).checkAccepted();
+        runSlotAt(1000);
+        verify(healthChecker).checkAccepted();
+        verify(associate, never()).checkAccepted();
+        runSlotAt(32000);
+        verify(associate).checkAccepted();
+        verify(reporter, never()).serviceIsOk(MonitoredServiceKey.EDQS);
+        verify(reporter, never()).serviceIsOk(MonitoredServiceKey.GENERAL);
+        assertThat(scheduledTasks).hasSize(1);
+        assertThat(delays.get(0)).isZero();
+        assertThat(delays.get(1)).isBetween(28000L, 29000L);
+        assertThat(delays.get(2)).isBetween(27000L, 28000L);
     }
 
     @Test
@@ -939,7 +950,7 @@ public class BaseMonitoringServiceProbeMetricsTest {
     public void loginFailure_schedulesNextCycle() throws Exception {
         givenLoginFails();
 
-        service.runChecks();
+        runChecksAndDrainProbes(1);
 
         assertThat(scheduledTasks).hasSize(1);
     }
@@ -948,7 +959,7 @@ public class BaseMonitoringServiceProbeMetricsTest {
     public void wsSubscribeFailure_closesWsClientAndSchedulesNextCycle() throws Exception {
         givenWsSubscribeFails();
 
-        service.runChecks();
+        runChecksAndDrainProbes(1);
 
         verify(wsClient).close();
         assertThat(scheduledTasks).hasSize(1);
@@ -1059,13 +1070,35 @@ public class BaseMonitoringServiceProbeMetricsTest {
     }
 
     @Test
-    public void flattenHealthCheckers_recomputedFresh_reflectsAssociatesAddedSinceLastCall() {
-        assertThat((List<?>) ReflectionTestUtils.invokeMethod(service, "flattenHealthCheckers")).hasSize(1);
-
+    public void nextCycleIncludesNewAssociateAndAccountsForProbeRuntime() throws Exception {
+        givenHealthyLoginAndWs();
+        BaseHealthChecker<TransportMonitoringConfig, TransportMonitoringTarget> second = mock(BaseHealthChecker.class);
         BaseHealthChecker<TransportMonitoringConfig, TransportMonitoringTarget> associate = mock(BaseHealthChecker.class);
-        when(healthChecker.getAssociates()).thenReturn(Map.of("associate-url", associate));
+        when(second.getTarget()).thenReturn(new TransportMonitoringTarget());
+        when(associate.getTarget()).thenReturn(new TransportMonitoringTarget());
+        ((List) ReflectionTestUtils.getField(service, "healthCheckers")).add(second);
 
-        assertThat((List<?>) ReflectionTestUtils.invokeMethod(service, "flattenHealthCheckers")).hasSize(2);
+        service.runChecks();
+        when(healthChecker.getAssociates()).thenReturn(Map.of("associate-url", associate));
+        runSlotAt(1000);
+        runSlotAt(32000);
+        verify(associate, never()).check(any());
+        verify(second).check(wsClient);
+        assertThat(delays.get(0)).isZero();
+        assertThat(delays.get(1)).isBetween(28000L, 29000L);
+        assertThat(delays.get(2)).isBetween(27000L, 28000L);
+
+        scheduledTasks.remove().run();
+        runSlotAt(1000);
+        runSlotAt(21000);
+        runSlotAt(61000);
+        verify(associate).check(wsClient);
+        verify(second, times(2)).check(wsClient);
+        assertThat(delays.get(3)).isZero();
+        assertThat(delays.get(4)).isBetween(18000L, 19000L);
+        assertThat(delays.get(5)).isBetween(18000L, 19000L);
+        assertThat(delays.get(6)).isZero();
+        assertThat(scheduledTasks).hasSize(1);
     }
 
     @Test

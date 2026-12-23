@@ -42,11 +42,12 @@ monitoring:
   ws:
     # WebSocket url, wss://DOMAIN by default. BREAKING: every auth type now uses /api/ws with a
     # message-based AuthCmd (server 3.6.2+), no fallback to the old ?token= endpoint.
+    # WSS verifies the hostname and uses the JVM truststore (-Djavax.net.ssl.trustStore for a private CA).
     base_url: '${WS_BASE_URL:wss://${monitoring.domain}}'
     # WebSocket request timeout
     request_timeout_ms: '${WS_REQUEST_TIMEOUT_MS:3000}'
 
-  # Checks frequency in milliseconds
+  # Positive cycle period in milliseconds. Each service spaces its probes across the cycle, including fallback checks.
   monitoring_rate_ms: '${MONITORING_RATE_MS:10000}'
   # Maximum time between request to transport and WebSocket update
   check_timeout_ms: '${CHECK_TIMEOUT_MS:5000}'
@@ -194,7 +195,7 @@ monitoring:
       # Push probe_success/probe_duration_ms via OTLP/HTTP to an OTel Collector
       enabled: '${METRICS_OTLP_ENABLED:false}'
       endpoint: '${METRICS_OTLP_ENDPOINT:http://localhost:4318/v1/metrics}'
-      # Keep <= monitoring.monitoring_rate_ms or short outages can be missed by OTLP entirely
+      # Push interval for timestamped samples. During outages the latest 10000 samples are retained in memory.
       step_ms: '${METRICS_OTLP_STEP_MS:10000}'
       # Alert (Slack/incident, same mechanism as transport/login checks) when a push to the
       # OTel Collector fails - toggled separately from probe metrics alerting, but has no effect

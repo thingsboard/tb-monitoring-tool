@@ -23,9 +23,12 @@ import io.micrometer.registry.otlp.OtlpMeterRegistry;
 import io.micrometer.prometheusmetrics.PrometheusMeterRegistry;
 import io.opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest;
 import io.opentelemetry.proto.metrics.v1.Metric;
+import io.opentelemetry.proto.metrics.v1.NumberDataPoint;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.thingsboard.monitoring.config.integration.IntegrationInfo;
+import org.thingsboard.monitoring.config.integration.IntegrationType;
 import org.thingsboard.monitoring.data.MonitoredServiceKey;
 import org.thingsboard.monitoring.service.MonitoringReporter;
 
@@ -51,7 +54,7 @@ public class ProbeMetricsRegistryConfigTest {
 
     private final ProbeMetricsRegistryConfig config = new ProbeMetricsRegistryConfig();
     private final MonitoringReporter reporter = mock(MonitoringReporter.class);
-    private final OtlpDirtyMetrics dirtyMetrics = new OtlpDirtyMetrics();
+    private final OtlpSamples samples = new OtlpSamples();
     private MeterRegistry registry;
     private HttpServer fakeCollector;
 
@@ -92,7 +95,7 @@ public class ProbeMetricsRegistryConfigTest {
         properties.getPrometheus().setEnabled(prometheusEnabled);
         properties.getPrometheus().setPort(prometheusPort);
         properties.getPrometheus().setBindAddress(prometheusBindAddress);
-        return config.probeMeterRegistry(properties, reporter, dirtyMetrics);
+        return config.probeMeterRegistry(properties, reporter, samples);
     }
 
     @Test
@@ -262,13 +265,23 @@ public class ProbeMetricsRegistryConfigTest {
         verify(reporter).serviceIsOk(MonitoredServiceKey.OTLP_EXPORT);
     }
 
-    private static int totalGaugeDataPoints(ExportMetricsServiceRequest request) {
+    private static List<NumberDataPoint> points(ExportMetricsServiceRequest request) {
         return request.getResourceMetricsList().stream()
                 .flatMap(rm -> rm.getScopeMetricsList().stream())
                 .flatMap(sm -> sm.getMetricsList().stream())
                 .filter(Metric::hasGauge)
-                .mapToInt(m -> m.getGauge().getDataPointsCount())
-                .sum();
+                .flatMap(m -> m.getGauge().getDataPointsList().stream())
+                .toList();
+    }
+
+    private ProbeMetricsRecorder recorder() throws IOException {
+        ProbeMetricsProperties properties = new ProbeMetricsProperties();
+        properties.getOtlp().setEnabled(true);
+        properties.getOtlp().setEndpoint("http://localhost:" + fakeCollector.getAddress().getPort() + "/v1/metrics");
+        properties.getOtlp().setStepMs(60000);
+        registry = config.probeMeterRegistry(properties, reporter, samples);
+        return new ProbeMetricsRecorder(registry, samples, properties, "acme.example.com",
+                "https://acme.example.com", "wss://acme.example.com", "acme-cluster-1");
     }
 
     private HttpServer startFakeCollector(List<ExportMetricsServiceRequest> received, int port) throws IOException {
@@ -283,53 +296,57 @@ public class ProbeMetricsRegistryConfigTest {
     }
 
     @Test
-    public void notReMarkedDirty_isNotResentOnNextPublish() throws Exception {
+    public void failureAndRecoveryBetweenPushes_keepBothValuesAndTimestamps() throws Exception {
         List<ExportMetricsServiceRequest> received = new CopyOnWriteArrayList<>();
         fakeCollector = startFakeCollector(received, 0);
+        ProbeMetricsRecorder recorder = recorder();
 
-        boolean otlpAlertingEnabled = false;
-        boolean prometheusEnabled = false;
-        registry = probeMeterRegistry(true, "http://localhost:" + fakeCollector.getAddress().getPort() + "/v1/metrics",
-                60000, otlpAlertingEnabled, prometheusEnabled, 0, "0.0.0.0");
-        Object otlpRegistry = otlpRegistryOf(registry);
-        registry.gauge("test_probe_gauge", 1d);
-        dirtyMetrics.markDirty("test_probe_gauge", Tags.empty()); // simulates one real probe writing this value
+        recorder.recordProbe(MonitoredServiceKey.LOGIN, false);
+        recorder.recordProbe(MonitoredServiceKey.LOGIN, true);
+        ReflectionTestUtils.invokeMethod(otlpRegistryOf(registry), "publish");
 
-        ReflectionTestUtils.invokeMethod(otlpRegistry, "publish"); // first push - dirty, goes out
-        ReflectionTestUtils.invokeMethod(otlpRegistry, "publish"); // second push - no new probe ran, filtered out
-
-        assertThat(received).hasSize(2); // the pipe is still exercised both times, just with an empty second payload
-        assertThat(totalGaugeDataPoints(received.get(0))).isEqualTo(1);
-        assertThat(totalGaugeDataPoints(received.get(1))).isEqualTo(0);
+        var points = points(received.getFirst());
+        assertThat(points).extracting(NumberDataPoint::getAsDouble).containsExactly(0d, 1d);
+        assertThat(points.getFirst().getTimeUnixNano()).isPositive().isLessThan(points.getLast().getTimeUnixNano());
     }
 
     @Test
-    public void reMarkedDirtyWithSameValue_isResentAnyway() throws Exception {
-        // the statuspage this feeds needs a point per real check, not per OTLP tick - so a probe that
-        // ran again and found the same "still healthy" result must still go out, unlike a value-equality
-        // dedup which would wrongly treat two identical-but-distinct check results as one stale value
+    public void failureRecordedDuringSend_isIncludedInNextPush() throws Exception {
         List<ExportMetricsServiceRequest> received = new CopyOnWriteArrayList<>();
-        fakeCollector = startFakeCollector(received, 0);
+        fakeCollector = HttpServer.create(new InetSocketAddress(0), 0);
+        ProbeMetricsRecorder recorder = recorder();
+        fakeCollector.createContext("/v1/metrics", exchange -> {
+            received.add(ExportMetricsServiceRequest.parseFrom(exchange.getRequestBody().readAllBytes()));
+            if (received.size() == 1) {
+                recorder.recordProbe(MonitoredServiceKey.LOGIN, false);
+            }
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        fakeCollector.start();
 
-        boolean otlpAlertingEnabled = false;
-        boolean prometheusEnabled = false;
-        registry = probeMeterRegistry(true, "http://localhost:" + fakeCollector.getAddress().getPort() + "/v1/metrics",
-                60000, otlpAlertingEnabled, prometheusEnabled, 0, "0.0.0.0");
-        Object otlpRegistry = otlpRegistryOf(registry);
-        registry.gauge("test_probe_gauge", 1d);
+        recorder.recordProbe(MonitoredServiceKey.LOGIN, true);
+        ReflectionTestUtils.invokeMethod(otlpRegistryOf(registry), "publish");
+        ReflectionTestUtils.invokeMethod(otlpRegistryOf(registry), "publish");
 
-        dirtyMetrics.markDirty("test_probe_gauge", Tags.empty()); // 1st real check
-        ReflectionTestUtils.invokeMethod(otlpRegistry, "publish");
-        dirtyMetrics.markDirty("test_probe_gauge", Tags.empty()); // 2nd real check, same value
-        ReflectionTestUtils.invokeMethod(otlpRegistry, "publish");
-
-        assertThat(received).hasSize(2);
-        assertThat(totalGaugeDataPoints(received.get(0))).isEqualTo(1);
-        assertThat(totalGaugeDataPoints(received.get(1))).isEqualTo(1);
+        assertThat(points(received.getFirst())).extracting(NumberDataPoint::getAsDouble).containsExactly(1d);
+        assertThat(points(received.getLast())).extracting(NumberDataPoint::getAsDouble).containsExactly(0d);
     }
 
     @Test
-    public void pushFailure_notClearedDirty_soNextSuccessfulPushStillIncludesIt() throws Exception {
+    public void collectorOutage_retainsMostRecentSamples() {
+        for (int i = 0; i <= OtlpSamples.CAPACITY; i++) {
+            samples.record("test_probe_gauge", Tags.empty(), i);
+        }
+
+        var pending = samples.snapshot();
+        assertThat(pending).hasSize(OtlpSamples.CAPACITY);
+        assertThat(pending.getFirst().point().getAsDouble()).isEqualTo(1);
+        assertThat(pending.getLast().point().getAsDouble()).isEqualTo(OtlpSamples.CAPACITY);
+    }
+
+    @Test
+    public void failedPush_retriesOriginalSampleAlongsideNewResults() throws Exception {
         // same pattern as otlpAlertingEnabled_pushSucceedsAfterAFailure_reportsServiceIsOk: nothing
         // listening on the port yet, so the first publish fails before a collector ever exists
         int port;
@@ -342,48 +359,47 @@ public class ProbeMetricsRegistryConfigTest {
                 otlpAlertingEnabled, prometheusEnabled, 0, "0.0.0.0");
         Object otlpRegistry = otlpRegistryOf(registry);
         registry.gauge("test_probe_gauge", 1d);
-        dirtyMetrics.markDirty("test_probe_gauge", Tags.empty());
+        samples.record("test_probe_gauge", Tags.empty(), 0d);
+        long timestamp = samples.snapshot().getFirst().point().getTimeUnixNano();
+        ReflectionTestUtils.invokeMethod(otlpRegistry, "publish");
 
-        ReflectionTestUtils.invokeMethod(otlpRegistry, "publish"); // fails - must not be marked as delivered
-
+        samples.record("test_probe_gauge", Tags.empty(), 1d);
         List<ExportMetricsServiceRequest> received = new CopyOnWriteArrayList<>();
         fakeCollector = startFakeCollector(received, port);
         ReflectionTestUtils.invokeMethod(otlpRegistry, "publish"); // now succeeds
 
         assertThat(received).hasSize(1);
-        assertThat(totalGaugeDataPoints(received.get(0))).isEqualTo(1); // the never-delivered value, not silently dropped
+        var points = points(received.getFirst());
+        assertThat(points).extracting(NumberDataPoint::getAsDouble).containsExactly(0d, 1d);
+        assertThat(points.getFirst().getTimeUnixNano()).isEqualTo(timestamp);
+        assertThat(samples.snapshot()).isEmpty();
     }
 
-
     @Test
-    public void recorderWrites_reachOtlpOnEveryProbeRun_evenWhenTheValueRepeats() throws Exception {
+    public void repeatedValue_onlyResendsTheTargetCheckedAgain() throws Exception {
         List<ExportMetricsServiceRequest> received = new CopyOnWriteArrayList<>();
         fakeCollector = startFakeCollector(received, 0);
+        ProbeMetricsRecorder recorder = recorder();
+        var first = new IntegrationInfo(IntegrationType.HTTP, "https://first.example.com");
+        var second = new IntegrationInfo(IntegrationType.HTTP, "https://second.example.com");
 
-        boolean otlpAlertingEnabled = false;
-        boolean prometheusEnabled = false;
-        registry = probeMeterRegistry(true, "http://localhost:" + fakeCollector.getAddress().getPort() + "/v1/metrics",
-                60000, otlpAlertingEnabled, prometheusEnabled, 0, "0.0.0.0");
-        ProbeMetricsProperties properties = new ProbeMetricsProperties();
-        properties.getOtlp().setEnabled(true);
-        ProbeMetricsRecorder recorder = new ProbeMetricsRecorder(registry, dirtyMetrics, properties, "acme.example.com",
-                "https://acme.example.com", "wss://acme.example.com", "acme-cluster-1");
-        Object otlpRegistry = otlpRegistryOf(registry);
-
-        recorder.recordProbe(MonitoredServiceKey.LOGIN, true);
-        ReflectionTestUtils.invokeMethod(otlpRegistry, "publish");
-        recorder.recordProbe(MonitoredServiceKey.LOGIN, true); // same value, but a real second probe run
-        ReflectionTestUtils.invokeMethod(otlpRegistry, "publish");
-        ReflectionTestUtils.invokeMethod(otlpRegistry, "publish"); // no probe ran since the last push
+        recorder.recordProbe(first, true);
+        recorder.recordProbe(second, true);
+        ReflectionTestUtils.invokeMethod(otlpRegistryOf(registry), "publish");
+        recorder.recordProbe(second, true);
+        ReflectionTestUtils.invokeMethod(otlpRegistryOf(registry), "publish");
+        ReflectionTestUtils.invokeMethod(otlpRegistryOf(registry), "publish");
 
         assertThat(received).hasSize(3);
-        assertThat(totalGaugeDataPoints(received.get(0))).isEqualTo(1);
-        assertThat(totalGaugeDataPoints(received.get(1))).isEqualTo(1);
-        assertThat(totalGaugeDataPoints(received.get(2))).isEqualTo(0);
+        assertThat(points(received.get(0))).hasSize(2);
+        assertThat(points(received.get(1))).singleElement().satisfies(point ->
+                assertThat(point.getAttributesList()).filteredOn(tag -> tag.getKey().equals("endpoint"))
+                        .extracting(tag -> tag.getValue().getStringValue()).containsExactly("second.example.com:443"));
+        assertThat(points(received.get(2))).isEmpty();
     }
 
     @Test
-    public void nonGaugeMetrics_passThroughTheDirtyFilter() throws Exception {
+    public void nonGaugeMetrics_passThrough() throws Exception {
         List<ExportMetricsServiceRequest> received = new CopyOnWriteArrayList<>();
         fakeCollector = startFakeCollector(received, 0);
 
@@ -391,7 +407,7 @@ public class ProbeMetricsRegistryConfigTest {
         boolean prometheusEnabled = false;
         registry = probeMeterRegistry(true, "http://localhost:" + fakeCollector.getAddress().getPort() + "/v1/metrics",
                 60000, otlpAlertingEnabled, prometheusEnabled, 0, "0.0.0.0");
-        registry.counter("test_counter").increment(); // not marked dirty, and not a gauge
+        registry.counter("test_counter").increment();
 
         ReflectionTestUtils.invokeMethod(otlpRegistryOf(registry), "publish");
 

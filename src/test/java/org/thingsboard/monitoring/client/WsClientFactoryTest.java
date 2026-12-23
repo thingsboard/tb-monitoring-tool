@@ -41,6 +41,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
@@ -146,6 +147,19 @@ class WsClientFactoryTest {
                 .isInstanceOf(IllegalStateException.class);
 
         verify(client).close();
+    }
+
+    @Test
+    void createClient_wss_usesDefaultTrustStore() throws Exception {
+        ReflectionTestUtils.setField(factory, "baseUrl", "wss://localhost:" + server.getPort());
+        WsClient client = mock(WsClient.class);
+        doReturn(true).when(client).connectBlocking(anyLong(), any());
+        WsClientFactory spyFactory = spy(factory);
+        doReturn(client).when(spyFactory).newWsClient(any());
+
+        spyFactory.createClient(AuthCmd.token("test-token"));
+
+        verify(client, never()).setSocketFactory(any());
     }
 
     @Test

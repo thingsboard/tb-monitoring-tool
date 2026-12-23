@@ -68,6 +68,9 @@ public class ThingsboardMonitoringApplication {
 
     @EventListener(ApplicationReadyEvent.class)
     public void startMonitoring() {
+        if (monitoringRateMs <= 0) {
+            throw new IllegalStateException("monitoring.monitoring_rate_ms must be greater than 0");
+        }
         entityService.checkEntities();
         log.info("Starting monitoring for {}", publicSharingService.isPe() ? "PE" : "CE");
         monitoringServices.forEach(BaseMonitoringService::init);

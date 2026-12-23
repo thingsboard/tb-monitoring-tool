@@ -36,7 +36,6 @@ import org.thingsboard.server.common.data.query.EntityKey;
 import org.thingsboard.server.common.data.query.EntityKeyType;
 import org.thingsboard.server.common.data.query.EntityListFilter;
 
-import javax.net.ssl.SSLParameters;
 import java.io.IOException;
 import java.net.Socket;
 import java.net.URI;
@@ -260,11 +259,6 @@ public class WsClient extends WebSocketClient implements AutoCloseable {
             updates.putAll(latest);
         });
         return updates;
-    }
-
-    @Override
-    protected void onSetSSLParameters(SSLParameters sslParameters) {
-        sslParameters.setEndpointIdentificationAlgorithm(null);
     }
 
 }

@@ -20,14 +20,30 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.test.util.ReflectionTestUtils;
 
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class MonitoringSchedulerConfigTest {
+
+    @Test
+    public void startMonitoring_rejectsNonPositiveMonitoringRateBeforeStartingServices() {
+        ThingsboardMonitoringApplication application = new ThingsboardMonitoringApplication(
+                List.of(), null, null, null, null);
+
+        for (int rate : new int[]{0, -1}) {
+            ReflectionTestUtils.setField(application, "monitoringRateMs", rate);
+            assertThatThrownBy(application::startMonitoring)
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessage("monitoring.monitoring_rate_ms must be greater than 0");
+        }
+    }
 
     @Test
     public void scheduledTasks_doNotRunOnTheMonitoringThread() throws Exception {

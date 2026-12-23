@@ -105,10 +105,7 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
     protected boolean checkCalculatedFields;
     @Value("${monitoring.monitoring_rate_ms}")
     private int monitoringRateMs;
-    // anchor scheduleNextCycle() on this cycle's start; probeIntervalMs also floors the delay (see nextCycleDelayMs()).
-    // Plain fields: one cycle in flight per service.
-    private long cycleStartMs;
-    private long probeIntervalMs;
+    private long cycleStartNanos;
 
     public void init() {
         if (configs == null || configs.isEmpty()) {
@@ -147,9 +144,7 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
     }
 
     public final void runChecks() {
-        cycleStartMs = System.currentTimeMillis();
-        // reset: a cycle failing before the chain starts must not inherit the previous cycle's floor
-        probeIntervalMs = 0;
+        cycleStartNanos = System.nanoTime();
         if (healthCheckers.isEmpty()) {
             scheduleNextCycle();
             return;
@@ -183,6 +178,7 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
                 // leaving last cycle's value stale, then fall back to the WS-independent signal
                 probeMetricsRecorder.removeProbe(MonitoredServiceKey.WS, ProbeMetricsRecorder.Removal.STALE_THIS_CYCLE);
                 fallBackToAcceptedChecks();
+                chainStarted = true;
                 return;
             } finally {
                 probeMetricsRecorder.recordProbe(loginServiceKey, loginSuccess);
@@ -201,6 +197,7 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
                 probeMetricsRecorder.removeActionDuration(MonitoredServiceKey.WS, ProbeMetricsRecorder.ACTION_SUBSCRIBE);
                 probeMetricsRecorder.recordProbe(MonitoredServiceKey.WS, false);
                 fallBackToAcceptedChecks();
+                chainStarted = true;
                 return;
             }
             reporter.serviceIsOk(MonitoredServiceKey.WS_CONNECT);
@@ -214,9 +211,7 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
 
             try {
                 reporter.reportLatencies();
-                List<BaseHealthChecker<C, T>> flattened = flattenHealthCheckers();
-                probeIntervalMs = monitoringRateMs / flattened.size();
-                scheduleProbe(flattened, 0, ws);
+                scheduleProbe(flattenHealthCheckers(), 0, ws);
                 chainStarted = true;
             } catch (Throwable t) {
                 // finishCycle() closes ws, and is never reached if the chain did not start
@@ -237,26 +232,30 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
     }
 
     private void scheduleProbe(List<BaseHealthChecker<C, T>> flattened, int index, WsClient ws) {
-        if (index >= flattened.size()) {
-            finishCycle(ws);
-            return;
-        }
+        BaseHealthChecker<C, T> checker = flattened.get(index);
+        long slotMs = (long) monitoringRateMs * index / flattened.size();
         scheduler.schedule(() -> {
             try {
-                // an earlier slot's DNS reconciliation may have retired this entry - don't resurrect its gauge
-                if (isLive(flattened.get(index))) {
-                    checkOne(flattened.get(index), ws);
+                if (ws == null) {
+                    checker.checkAccepted();
+                } else if (isLive(checker)) {
+                    // An earlier slot's DNS reconciliation may have retired this entry.
+                    checkOne(checker, ws);
                 }
             } catch (Throwable t) {
-                log.warn("[{}] Probe failed for {}", getName(), flattened.get(index).getCachedInfo(), t);
+                log.warn("[{}] Probe failed for {}", getName(), checker.getCachedInfo(), t);
             } finally {
                 scheduleNextProbeOrFinish(flattened, index + 1, ws);
             }
-        }, index == 0 ? 0 : probeIntervalMs, TimeUnit.MILLISECONDS);
+        }, delayUntil(slotMs), TimeUnit.MILLISECONDS);
     }
 
     // schedule() can throw (e.g. rejected at shutdown); unguarded, that would silently stop the chain
     private void scheduleNextProbeOrFinish(List<BaseHealthChecker<C, T>> flattened, int index, WsClient ws) {
+        if (index == flattened.size()) {
+            finishCycle(ws);
+            return;
+        }
         try {
             scheduleProbe(flattened, index, ws);
         } catch (Throwable t) {
@@ -268,14 +267,13 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
 
     @PreDestroy
     private void closeActiveWs() {
-        WsClient ws = activeWs.getAndSet(null);
-        if (ws != null) {
-            closeQuietly(ws);
-        }
+        closeQuietly(activeWs.get());
     }
 
     private void closeQuietly(WsClient ws) {
-        activeWs.compareAndSet(ws, null);
+        if (ws == null || !activeWs.compareAndSet(ws, null)) {
+            return;
+        }
         try {
             ws.close();
         } catch (Exception e) {
@@ -312,6 +310,9 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
 
     private void finishCycle(WsClient ws) {
         try {
+            if (ws == null) {
+                return;
+            }
             if (checkEdqs) {
                 try {
                     stopWatch.start();
@@ -329,6 +330,8 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
             reporter.reportLatencies();
             reporter.serviceIsOk(MonitoredServiceKey.GENERAL);
             log.debug("Finished {}", getName());
+        } catch (Throwable t) {
+            log.error("[{}] Failed to finish monitoring cycle", getName(), t);
         } finally {
             closeQuietly(ws);
             scheduleNextCycle();
@@ -338,17 +341,15 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
     // terminal step of every cycle: recurrence is ours, so a throw here must not silently stop monitoring
     private void scheduleNextCycle() {
         try {
-            scheduler.schedule(this::runChecks, nextCycleDelayMs(), TimeUnit.MILLISECONDS);
+            scheduler.schedule(this::runChecks, delayUntil(monitoringRateMs), TimeUnit.MILLISECONDS);
         } catch (Throwable t) {
             log.error("[{}] Failed to schedule the next monitoring cycle - monitoring has stopped and needs a restart", getName(), t);
         }
     }
 
-    // anchored on cycle start so a long cycle does not push the next one out to ~2x the rate; the
-    // probeIntervalMs floor keeps an overrunning cycle off a still-draining chain
-    private long nextCycleDelayMs() {
-        long elapsedMs = System.currentTimeMillis() - cycleStartMs;
-        return Math.max(probeIntervalMs, monitoringRateMs - elapsedMs);
+    private long delayUntil(long offsetMs) {
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cycleStartNanos);
+        return Math.max(0, offsetMs - elapsedMs);
     }
 
     private record ReconciliationFailureKey(Object delegate) implements ShortNameProvider {
@@ -379,12 +380,11 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
         }
         for (String url : prevAssociatedUrls) {
             if (!associatedUrls.contains(url)) {
-                BaseHealthChecker<C, T> retiredAssociate = associates.get(url);
+                BaseHealthChecker<C, T> retiredAssociate = associates.remove(url);
                 // remove the metric before stopHealthChecker(), which can throw and skip everything after it
                 probeMetricsRecorder.removeProbe(retiredAssociate.getCachedInfo(), ProbeMetricsRecorder.Removal.PERMANENT);
                 probeMetricsRecorder.removeAcceptedProbe(retiredAssociate.getCachedInfo(), ProbeMetricsRecorder.Removal.PERMANENT);
                 stopHealthChecker(retiredAssociate);
-                associates.remove(url);
                 changed = true;
             }
         }
@@ -497,19 +497,15 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
     // takes over instead (covers both transport and integration health checkers - this method runs
     // for either subclass, not just TransportsMonitoringService)
     private void fallBackToAcceptedChecks() {
-        flattenHealthCheckers().forEach(healthChecker ->
+        List<BaseHealthChecker<C, T>> flattened = flattenHealthCheckers();
+        flattened.forEach(healthChecker ->
                 probeMetricsRecorder.removeProbe(healthChecker.getCachedInfo(), ProbeMetricsRecorder.Removal.STALE_THIS_CYCLE));
-        checkAllAccepted();
-    }
-
-    // always runs regardless of OTLP/Prometheus export; deliberately serial (see freshThisCycle)
-    private void checkAllAccepted() {
-        healthCheckers.forEach(healthChecker -> healthChecker.checkAccepted());
+        scheduleProbe(flattened, 0, null);
     }
 
     private void stopHealthChecker(BaseHealthChecker<C, T> healthChecker) throws Exception {
-        healthChecker.destroyClient();
         devices.remove(healthChecker.getTarget().getDeviceId());
+        healthChecker.destroyClient();
         log.info("Stopped {} for {}", healthChecker.getClass().getSimpleName(), healthChecker.getTarget().getBaseUrl());
     }
 

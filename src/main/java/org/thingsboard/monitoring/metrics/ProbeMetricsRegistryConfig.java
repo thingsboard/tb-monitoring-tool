@@ -29,8 +29,6 @@ import io.micrometer.registry.otlp.OtlpMetricsSender;
 import io.opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest;
 import io.opentelemetry.proto.metrics.v1.Gauge;
 import io.opentelemetry.proto.metrics.v1.Metric;
-import io.opentelemetry.proto.metrics.v1.NumberDataPoint;
-import io.opentelemetry.proto.metrics.v1.ResourceMetrics;
 import io.opentelemetry.proto.metrics.v1.ScopeMetrics;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.annotation.Bean;
@@ -44,7 +42,6 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -65,13 +62,13 @@ public class ProbeMetricsRegistryConfig {
 
     @Bean
     public MeterRegistry probeMeterRegistry(ProbeMetricsProperties metricsProperties, MonitoringReporter reporter,
-                                             OtlpDirtyMetrics dirtyMetrics) throws IOException {
+                                             OtlpSamples samples) throws IOException {
         ProbeMetricsProperties.Otlp otlp = metricsProperties.getOtlp();
         ProbeMetricsProperties.Prometheus prometheus = metricsProperties.getPrometheus();
         CompositeMeterRegistry composite = new CompositeMeterRegistry();
         try {
             if (otlp.isEnabled()) {
-                composite.add(createOtlpRegistry(otlp.getEndpoint(), otlp.getStepMs(), otlp.isAlertingEnabled(), reporter, dirtyMetrics));
+                composite.add(createOtlpRegistry(otlp.getEndpoint(), otlp.getStepMs(), otlp.isAlertingEnabled(), reporter, samples));
                 log.info("Probe metrics: OTLP export enabled, pushing to {}", otlp.getEndpoint());
             }
             if (prometheus.isEnabled()) {
@@ -88,7 +85,7 @@ public class ProbeMetricsRegistryConfig {
     }
 
     private OtlpMeterRegistry createOtlpRegistry(String endpoint, long stepMs, boolean alertingEnabled, MonitoringReporter reporter,
-                                                  OtlpDirtyMetrics dirtyMetrics) {
+                                                  OtlpSamples samples) {
         OtlpConfig otlpConfig = new OtlpConfig() {
             @Override
             public String get(String key) {
@@ -112,51 +109,35 @@ public class ProbeMetricsRegistryConfig {
                 return attributes;
             }
         };
-        OtlpMetricsSender sender = dedupingSender(new OtlpHttpMetricsSender(new HttpUrlConnectionSender()), dirtyMetrics);
+        OtlpMetricsSender sender = sampleSender(new OtlpHttpMetricsSender(new HttpUrlConnectionSender()), samples);
         if (alertingEnabled) {
             sender = withAlerting(sender, reporter);
         }
         return OtlpMeterRegistry.builder(otlpConfig).clock(Clock.SYSTEM).metricsSender(sender).build();
     }
 
-    // Drops data points not marked dirty since the last successful send, so each real probe result goes out once, even if unchanged.
-    // Always calls the delegate so withAlerting still tests the pipe.
-    private static OtlpMetricsSender dedupingSender(OtlpMetricsSender delegate, OtlpDirtyMetrics dirtyMetrics) {
+    private static OtlpMetricsSender sampleSender(OtlpMetricsSender delegate, OtlpSamples samples) {
         return request -> {
-            ExportMetricsServiceRequest original = ExportMetricsServiceRequest.parseFrom(request.getMetricsData());
-            List<List<String>> included = new ArrayList<>();
-            ExportMetricsServiceRequest.Builder filtered = ExportMetricsServiceRequest.newBuilder();
-            for (ResourceMetrics rm : original.getResourceMetricsList()) {
-                ResourceMetrics.Builder rmBuilder = rm.toBuilder().clearScopeMetrics();
-                for (ScopeMetrics sm : rm.getScopeMetricsList()) {
-                    ScopeMetrics.Builder smBuilder = sm.toBuilder().clearMetrics();
-                    for (Metric metric : sm.getMetricsList()) {
-                        if (!metric.hasGauge()) {
-                            smBuilder.addMetrics(metric); // this app only emits gauges, but don't silently drop other types
-                            continue;
-                        }
-                        List<NumberDataPoint> fresh = new ArrayList<>();
-                        for (NumberDataPoint point : metric.getGauge().getDataPointsList()) {
-                            List<String> key = OtlpDirtyMetrics.key(metric.getName(), point.getAttributesList());
-                            if (dirtyMetrics.isDirty(key)) {
-                                fresh.add(point);
-                                included.add(key);
-                            }
-                        }
-                        if (!fresh.isEmpty()) {
-                            smBuilder.addMetrics(metric.toBuilder().setGauge(Gauge.newBuilder().addAllDataPoints(fresh)));
-                        }
-                    }
-                    rmBuilder.addScopeMetrics(smBuilder);
-                }
-                filtered.addResourceMetrics(rmBuilder);
+            List<OtlpSamples.Sample> batch = samples.snapshot();
+            Map<String, Gauge.Builder> gauges = new HashMap<>();
+            for (var sample : batch) {
+                gauges.computeIfAbsent(sample.name(), k -> Gauge.newBuilder()).addDataPoints(sample.point());
             }
-            delegate.send(OtlpMetricsSender.Request.builder(filtered.build().toByteArray())
+
+            // Micrometer emits one scope per request. Replace its latest-value gauges with actual probe samples.
+            var payload = ExportMetricsServiceRequest.parseFrom(request.getMetricsData()).toBuilder();
+            ScopeMetrics.Builder scope = payload.getResourceMetricsBuilder(0).getScopeMetricsBuilder(0);
+            List<Metric> otherMetrics = scope.getMetricsList().stream().filter(metric -> !metric.hasGauge()).toList();
+            scope.clearMetrics().addAllMetrics(otherMetrics);
+            gauges.forEach((name, gauge) -> scope.addMetrics(Metric.newBuilder().setName(name).setGauge(gauge)));
+
+            delegate.send(OtlpMetricsSender.Request.builder(payload.build().toByteArray())
                     .address(request.getAddress())
                     .headers(request.getHeaders())
                     .build());
-            // cleared only after a successful send, so a failed push is retried on the next tick
-            included.forEach(dirtyMetrics::clear);
+            if (!batch.isEmpty()) {
+                samples.acknowledge(batch.getLast().point().getTimeUnixNano());
+            }
         };
     }
 

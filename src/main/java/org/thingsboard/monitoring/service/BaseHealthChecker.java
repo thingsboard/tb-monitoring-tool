@@ -98,11 +98,10 @@ public abstract class BaseHealthChecker<C extends MonitoringConfig, T extends Mo
         } finally {
             probeMetricsRecorder.recordProbe(info, success);
         }
-        // no associates fan-out: flattenHealthCheckers() schedules each associate as its own entry, so it would be probed twice
     }
 
     // the actual probe sequence, factored out of check() so that method is just the alerting/metrics
-    // envelope (try/catch/finally + associates fan-out) around this "how a check actually runs" body.
+    // envelope (try/catch/finally) around this "how a check actually runs" body.
     // Each stage clears its own action-duration gauge on failure before rethrowing, so a partial
     // attempt never leaves a stale duration behind for an action that didn't actually complete.
     private void doCheck(WsClient wsClient) {
@@ -176,7 +175,6 @@ public abstract class BaseHealthChecker<C extends MonitoringConfig, T extends Mo
             reporter.serviceIsOk(acceptedKey);
         }
         probeMetricsRecorder.recordAcceptedProbe(info, success);
-        associates.values().forEach(healthChecker -> healthChecker.checkAccepted());
     }
 
     private void checkWsUpdates(WsClient wsClient, String testValue) {
