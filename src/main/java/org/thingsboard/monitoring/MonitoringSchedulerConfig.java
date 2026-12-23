@@ -17,6 +17,8 @@ package org.thingsboard.monitoring;
 
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.scheduling.TaskScheduler;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import org.thingsboard.common.util.ThingsBoardExecutors;
 
 import java.util.concurrent.ScheduledExecutorService;
@@ -28,6 +30,14 @@ public class MonitoringSchedulerConfig {
     @Bean(destroyMethod = "")
     public ScheduledExecutorService monitoringScheduler() {
         return ThingsBoardExecutors.newSingleThreadScheduledExecutor("monitoring");
+    }
+
+    // without a TaskScheduler bean, Spring runs @Scheduled tasks on the monitoring executor above (and Boot skips its own)
+    @Bean
+    public TaskScheduler taskScheduler() {
+        ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
+        scheduler.setThreadNamePrefix("scheduling-");
+        return scheduler;
     }
 
 }
