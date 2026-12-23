@@ -27,7 +27,6 @@ import io.micrometer.registry.otlp.OtlpHttpMetricsSender;
 import io.micrometer.registry.otlp.OtlpMeterRegistry;
 import io.micrometer.registry.otlp.OtlpMetricsSender;
 import io.opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest;
-import io.opentelemetry.proto.common.v1.KeyValue;
 import io.opentelemetry.proto.metrics.v1.Gauge;
 import io.opentelemetry.proto.metrics.v1.Metric;
 import io.opentelemetry.proto.metrics.v1.NumberDataPoint;
@@ -46,7 +45,6 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -121,13 +119,8 @@ public class ProbeMetricsRegistryConfig {
         return OtlpMeterRegistry.builder(otlpConfig).clock(Clock.SYSTEM).metricsSender(sender).build();
     }
 
-    // OtlpMeterRegistry re-exports every gauge on every step_ms tick regardless of whether a real
-    // probe wrote a fresh value since the last tick. Strips data points ProbeMetricsRecorder hasn't
-    // marked dirty since the last successful send, so a step_ms shorter than a probe's own cadence
-    // sends each real result exactly once - not on every tick, but not deduped away either (a
-    // repeated "still healthy" must still go out, since the statuspage this feeds expects a point per
-    // check, not per tick). Always still calls the delegate even with nothing dirty, so
-    // withAlerting's OTLP-pipe health check keeps testing connectivity.
+    // Drops data points not marked dirty since the last successful send, so each real probe result goes out once, even if unchanged.
+    // Always calls the delegate so withAlerting still tests the pipe.
     private static OtlpMetricsSender dedupingSender(OtlpMetricsSender delegate, OtlpDirtyMetrics dirtyMetrics) {
         return request -> {
             ExportMetricsServiceRequest original = ExportMetricsServiceRequest.parseFrom(request.getMetricsData());
@@ -144,7 +137,7 @@ public class ProbeMetricsRegistryConfig {
                         }
                         List<NumberDataPoint> fresh = new ArrayList<>();
                         for (NumberDataPoint point : metric.getGauge().getDataPointsList()) {
-                            List<String> key = dataPointKey(metric.getName(), point);
+                            List<String> key = OtlpDirtyMetrics.key(metric.getName(), point.getAttributesList());
                             if (dirtyMetrics.isDirty(key)) {
                                 fresh.add(point);
                                 included.add(key);
@@ -162,19 +155,9 @@ public class ProbeMetricsRegistryConfig {
                     .address(request.getAddress())
                     .headers(request.getHeaders())
                     .build());
-            // only cleared once the send above returned without throwing - a failed push must not be
-            // remembered as delivered, or the value would never be retried on a later tick
+            // cleared only after a successful send, so a failed push is retried on the next tick
             included.forEach(dirtyMetrics::clear);
         };
-    }
-
-    private static List<String> dataPointKey(String metricName, NumberDataPoint point) {
-        List<String> key = new ArrayList<>();
-        key.add(metricName);
-        point.getAttributesList().stream()
-                .sorted(Comparator.comparing(KeyValue::getKey))
-                .forEach(kv -> key.add(kv.getKey() + "=" + kv.getValue().getStringValue()));
-        return key;
     }
 
     // alerts on real OTLP push failures via Slack/incident, not as a probe metric - a broken

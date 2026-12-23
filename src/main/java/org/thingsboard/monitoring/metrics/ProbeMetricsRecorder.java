@@ -74,11 +74,7 @@ public class ProbeMetricsRecorder {
     // action gauges recorded per probe, so removeProbe can clean them up without knowing them upfront
     private final Map<Tags, Set<String>> actionsByBaseTags = new ConcurrentHashMap<>();
     // tags with fresh data this cycle - protects a colliding sibling from wiping a just-recorded gauge.
-    // Best-effort, not a hard guarantee: probes are now spread across most of monitoring_rate_ms, so
-    // two services sharing this recorder can have their cycles interleave, and a later startCycle()
-    // can clear marks that an in-flight earlier cycle already set. Blast radius stays limited to the
-    // already-warned label-collision case (see warnIfLabelCollision) - not worth per-service scoping
-    // at this tool's scale.
+    // Best-effort: services' cycles can interleave and a later startCycle() can clear an in-flight cycle's marks (only matters for the already-warned label collision).
     private final Set<Tags> freshThisCycle = ConcurrentHashMap.newKeySet();
 
     public ProbeMetricsRecorder(MeterRegistry meterRegistry,
@@ -320,8 +316,7 @@ public class ProbeMetricsRecorder {
                     .register(meterRegistry);
             return new RegisteredGauge(gauge, ref);
         }).value().set(value);
-        // marks it for the next OTLP export regardless of whether the value actually changed - a
-        // real probe result must go out at least once, even a repeated "still healthy"
+        // a real probe result must go out even if the value is unchanged
         dirtyMetrics.markDirty(metricName, tags);
     }
 

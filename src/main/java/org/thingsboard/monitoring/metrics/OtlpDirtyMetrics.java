@@ -17,6 +17,7 @@ package org.thingsboard.monitoring.metrics;
 
 import io.micrometer.core.instrument.Tag;
 import io.micrometer.core.instrument.Tags;
+import io.opentelemetry.proto.common.v1.KeyValue;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
@@ -25,12 +26,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
-// Bridges ProbeMetricsRecorder (marks a metric dirty every time a real probe writes a value,
-// whether or not that value differs from before) and the OTLP dedup sender in
-// ProbeMetricsRegistryConfig (includes a dirty metric in the next export, then clears it - so it
-// goes out exactly once per real probe run, not once per step_ms tick). Its own bean with no
-// dependencies so neither side has to depend on the other - ProbeMetricsRecorder needs the
-// composite MeterRegistry that the OTLP sender is built into, so a direct dependency would cycle.
+// Marked on every real probe write; the OTLP sender exports a dirty metric once, then clears it.
+// Its own bean so the recorder and the sender (built into the registry the recorder needs) do not depend on each other.
 @Component
 public class OtlpDirtyMetrics {
 
@@ -48,14 +45,19 @@ public class OtlpDirtyMetrics {
         dirty.remove(key);
     }
 
-    // must produce the same List<String> shape as ProbeMetricsRegistryConfig.dataPointKey() (metric
-    // name, then each tag as "key=value" sorted by key) - the OTLP sender parses its own already-
-    // serialized payload back into protobuf and looks up dirty-ness by this same key, so the two
-    // derivations have to agree even though they read from different types (Tags here, KeyValue there)
-    private static List<String> key(String metricName, Tags tags) {
+    // both builders must produce the same shape: metric name, then "key=value" per tag, sorted by key
+    static List<String> key(String metricName, Tags tags) {
         List<String> key = new ArrayList<>();
         key.add(metricName);
         tags.stream().sorted(Comparator.comparing(Tag::getKey)).forEach(t -> key.add(t.getKey() + "=" + t.getValue()));
+        return key;
+    }
+
+    static List<String> key(String metricName, List<KeyValue> attributes) {
+        List<String> key = new ArrayList<>();
+        key.add(metricName);
+        attributes.stream().sorted(Comparator.comparing(KeyValue::getKey))
+                .forEach(kv -> key.add(kv.getKey() + "=" + kv.getValue().getStringValue()));
         return key;
     }
 

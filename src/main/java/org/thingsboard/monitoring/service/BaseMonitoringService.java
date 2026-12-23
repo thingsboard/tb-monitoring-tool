@@ -105,9 +105,8 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
     protected boolean checkCalculatedFields;
     @Value("${monitoring.monitoring_rate_ms}")
     private int monitoringRateMs;
-    // both anchor scheduleNextCycle()'s delay on when THIS cycle started rather than when it
-    // finishes - single-threaded scheduler, only one cycle in flight per service, so plain fields
-    // are safe. probeIntervalMs also doubles as the delay floor (see nextCycleDelayMs()).
+    // anchor scheduleNextCycle() on this cycle's start; probeIntervalMs also floors the delay (see nextCycleDelayMs()).
+    // Plain fields: one cycle in flight per service.
     private long cycleStartMs;
     private long probeIntervalMs;
 
@@ -149,8 +148,7 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
 
     public final void runChecks() {
         cycleStartMs = System.currentTimeMillis();
-        // reset so a cycle that fails before ever computing a real value (login/WS-connect/WS-subscribe
-        // failure) doesn't apply a stale floor left over from a previous successful cycle's probe count
+        // reset: a cycle failing before the chain starts must not inherit the previous cycle's floor
         probeIntervalMs = 0;
         if (healthCheckers.isEmpty()) {
             scheduleNextCycle();
@@ -221,8 +219,7 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
                 scheduleProbe(flattened, 0, ws);
                 chainStarted = true;
             } catch (Throwable t) {
-                // nothing past this point closes ws otherwise - finishCycle() (which normally does)
-                // is never reached if the chain never actually got kicked off
+                // finishCycle() closes ws, and is never reached if the chain did not start
                 closeQuietly(ws);
                 throw t;
             }
@@ -246,8 +243,7 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
         }
         scheduler.schedule(() -> {
             try {
-                // an earlier entry's slot (e.g. a DNS reconciliation) may have already retired this
-                // one this same cycle - re-probing it would resurrect a gauge for a target that's gone
+                // an earlier slot's DNS reconciliation may have retired this entry - don't resurrect its gauge
                 if (isLive(flattened.get(index))) {
                     checkOne(flattened.get(index), ws);
                 }
@@ -259,10 +255,7 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
         }, index == 0 ? 0 : probeIntervalMs, TimeUnit.MILLISECONDS);
     }
 
-    // scheduler.schedule() itself can throw (e.g. a RejectedExecutionException racing shutdown) - unlike
-    // the scheduleWithFixedDelay() this replaced, a plain schedule() has no wrapper that catches and
-    // logs an escaping exception, so left unguarded this would silently and permanently stop the chain
-    // (and, for the terminal step, this service's monitoring for good) with nothing in the logs to show it
+    // schedule() can throw (e.g. rejected at shutdown); unguarded, that would silently stop the chain
     private void scheduleNextProbeOrFinish(List<BaseHealthChecker<C, T>> flattened, int index, WsClient ws) {
         try {
             scheduleProbe(flattened, index, ws);
@@ -342,11 +335,7 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
         }
     }
 
-    // this is the terminal step of every cycle - unlike the scheduleWithFixedDelay() this replaced
-    // (whose periodic re-invocation didn't depend on anything we do), recurrence from here on is
-    // entirely our own responsibility, so an exception escaping this specific call (e.g. a
-    // RejectedExecutionException racing shutdown) must never be allowed to silently and permanently
-    // stop this service's monitoring with nothing in the logs to show it
+    // terminal step of every cycle: recurrence is ours, so a throw here must not silently stop monitoring
     private void scheduleNextCycle() {
         try {
             scheduler.schedule(this::runChecks, nextCycleDelayMs(), TimeUnit.MILLISECONDS);
@@ -355,10 +344,8 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
         }
     }
 
-    // anchored on cycleStartMs (not "now") so a cycle whose probes consumed most of monitoringRateMs
-    // doesn't push the next cycle out to roughly 2x monitoringRateMs after this one started. The
-    // probeIntervalMs floor keeps at least one probe-interval of headroom so an overrunning cycle
-    // can't schedule the next one on top of a still-draining chain.
+    // anchored on cycle start so a long cycle does not push the next one out to ~2x the rate; the
+    // probeIntervalMs floor keeps an overrunning cycle off a still-draining chain
     private long nextCycleDelayMs() {
         long elapsedMs = System.currentTimeMillis() - cycleStartMs;
         return Math.max(probeIntervalMs, monitoringRateMs - elapsedMs);

@@ -98,9 +98,7 @@ public abstract class BaseHealthChecker<C extends MonitoringConfig, T extends Mo
         } finally {
             probeMetricsRecorder.recordProbe(info, success);
         }
-        // no associates fan-out here (unlike checkAccepted() below): BaseMonitoringService's
-        // flattenHealthCheckers() now schedules every associate as its own separate chain entry, so
-        // this would double-probe each one - once here, once at its own scheduled slot
+        // no associates fan-out: flattenHealthCheckers() schedules each associate as its own entry, so it would be probed twice
     }
 
     // the actual probe sequence, factored out of check() so that method is just the alerting/metrics
