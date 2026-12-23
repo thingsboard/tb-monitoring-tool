@@ -39,7 +39,10 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.ToIntFunction;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -285,14 +288,101 @@ public class ProbeMetricsRegistryConfigTest {
     }
 
     private HttpServer startFakeCollector(List<ExportMetricsServiceRequest> received, int port) throws IOException {
+        return startFakeCollector(received, port, request -> 200);
+    }
+
+    private HttpServer startFakeCollector(List<ExportMetricsServiceRequest> received, int port,
+                                          ToIntFunction<ExportMetricsServiceRequest> status) throws IOException {
         HttpServer collector = HttpServer.create(new InetSocketAddress(port), 0);
         collector.createContext("/v1/metrics", exchange -> {
-            received.add(ExportMetricsServiceRequest.parseFrom(exchange.getRequestBody().readAllBytes()));
-            exchange.sendResponseHeaders(200, -1);
+            var request = ExportMetricsServiceRequest.parseFrom(exchange.getRequestBody().readAllBytes());
+            received.add(request);
+            exchange.sendResponseHeaders(status.applyAsInt(request), -1);
             exchange.close();
         });
         collector.start();
         return collector;
+    }
+
+    @Test
+    public void fullBacklog_fitsOneMiBCollectorAndDrainsInOrder() throws Exception {
+        List<ExportMetricsServiceRequest> received = new CopyOnWriteArrayList<>();
+        fakeCollector = startFakeCollector(received, 0, request -> request.getSerializedSize() > 1024 * 1024 ? 413 : 200);
+        ProbeMetricsRecorder recorder = recorder();
+        for (int i = 0; i < OtlpSamples.CAPACITY; i++) {
+            recorder.recordProbe(MonitoredServiceKey.LOGIN, i % 2 == 0);
+        }
+        var expected = samples.snapshot().stream().map(OtlpSamples.Sample::point).toList();
+
+        ReflectionTestUtils.invokeMethod(otlpRegistryOf(registry), "publish");
+
+        assertThat(received).hasSizeGreaterThan(1).allMatch(request -> request.getSerializedSize() <= 1024 * 1024);
+        assertThat(received).flatExtracting(ProbeMetricsRegistryConfigTest::points).containsExactlyElementsOf(expected);
+        assertThat(samples.snapshot()).isEmpty();
+    }
+
+    @Test
+    public void oversizedPush_splitsAndRetriesOnlyUnsentSamplesAfterPartialFailure() throws Exception {
+        List<ExportMetricsServiceRequest> received = new CopyOnWriteArrayList<>();
+        fakeCollector = startFakeCollector(received, 0, request -> {
+            if (points(request).size() > 2) {
+                return 413;
+            }
+            return received.size() == 3 ? 503 : 200;
+        });
+        ProbeMetricsRecorder recorder = recorder();
+        registry.counter("test_counter").increment();
+        for (int i = 0; i < 4; i++) {
+            recorder.recordProbe(MonitoredServiceKey.LOGIN, i % 2 == 0);
+        }
+        var expected = samples.snapshot();
+
+        ReflectionTestUtils.invokeMethod(otlpRegistryOf(registry), "publish");
+
+        assertThat(received).extracting(request -> points(request).size()).containsExactly(4, 2, 2);
+        assertThat(points(received.get(1))).containsExactly(expected.get(0).point(), expected.get(1).point());
+        assertThat(received.get(1).getResourceMetrics(0).getScopeMetrics(0).getMetricsList()).anyMatch(Metric::hasSum);
+        assertThat(received.get(2).getResourceMetrics(0).getScopeMetrics(0).getMetricsList()).noneMatch(Metric::hasSum);
+        assertThat(samples.snapshot()).containsExactly(expected.get(2), expected.get(3));
+
+        ReflectionTestUtils.invokeMethod(otlpRegistryOf(registry), "publish");
+
+        assertThat(points(received.getLast())).containsExactly(expected.get(2).point(), expected.get(3).point());
+        assertThat(samples.snapshot()).isEmpty();
+    }
+
+    @Test
+    public void mixedGauges_keepTheirNamesValuesAndTags() throws Exception {
+        List<ExportMetricsServiceRequest> received = new CopyOnWriteArrayList<>();
+        fakeCollector = startFakeCollector(received, 0);
+        ProbeMetricsRecorder recorder = recorder();
+        recorder.recordProbe(MonitoredServiceKey.LOGIN, true);
+        recorder.recordActionDuration(MonitoredServiceKey.LOGIN, "request", 12_500_000L);
+        recorder.recordHeartbeat();
+        double heartbeat = registry.get("tb_monitoring_last_run_timestamp_seconds").gauge().value();
+
+        ReflectionTestUtils.invokeMethod(otlpRegistryOf(registry), "publish");
+
+        var metrics = received.getFirst().getResourceMetrics(0).getScopeMetrics(0).getMetricsList();
+        assertThat(metrics).extracting(Metric::getName)
+                .containsExactlyInAnyOrder("probe_success", "probe_duration_ms", "tb_monitoring_last_run_timestamp_seconds");
+        Map<String, NumberDataPoint> gauges = metrics.stream().collect(Collectors.toMap(Metric::getName, metric -> {
+            assertThat(metric.getGauge().getDataPointsCount()).isOne();
+            return metric.getGauge().getDataPoints(0);
+        }));
+        var login = Map.of("domain", "acme.example.com", "label", "acme-cluster-1", "check", "login",
+                "endpoint", "acme.example.com:443/api/auth/login", "kind", "probe");
+        assertThat(gauges.get("probe_success").getAsDouble()).isEqualTo(1);
+        assertThat(tags(gauges.get("probe_success"))).isEqualTo(login);
+        assertThat(gauges.get("probe_duration_ms").getAsDouble()).isEqualTo(12.5);
+        assertThat(tags(gauges.get("probe_duration_ms"))).containsAllEntriesOf(login).containsEntry("action", "request").hasSize(6);
+        assertThat(gauges.get("tb_monitoring_last_run_timestamp_seconds").getAsDouble()).isEqualTo(heartbeat);
+        assertThat(tags(gauges.get("tb_monitoring_last_run_timestamp_seconds")))
+                .isEqualTo(Map.of("domain", "acme.example.com", "label", "acme-cluster-1"));
+    }
+
+    private static Map<String, String> tags(NumberDataPoint point) {
+        return point.getAttributesList().stream().collect(Collectors.toMap(tag -> tag.getKey(), tag -> tag.getValue().getStringValue()));
     }
 
     @Test

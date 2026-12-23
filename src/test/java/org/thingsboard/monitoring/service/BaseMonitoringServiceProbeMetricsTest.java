@@ -29,6 +29,7 @@ import org.thingsboard.monitoring.ThingsboardMonitoringApplication;
 import org.thingsboard.monitoring.client.TbClient;
 import org.thingsboard.monitoring.client.WsClient;
 import org.thingsboard.monitoring.client.WsClientFactory;
+import org.thingsboard.monitoring.config.DeviceConfig;
 import org.thingsboard.monitoring.config.transport.TransportMonitoringConfig;
 import org.thingsboard.monitoring.config.transport.TransportMonitoringTarget;
 import org.thingsboard.monitoring.data.Latencies;
@@ -685,58 +686,62 @@ public class BaseMonitoringServiceProbeMetricsTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    public void reconcileAssociates_retiresDeviceEvenWhenClientCleanupFails(boolean cleanupFails) throws Exception {
+    public void reconcileAssociates_retiresAllRemovedIpsEvenWhenClientCleanupFails(boolean cleanupFails) throws Exception {
+        Object parentInfo = new Object();
+        when(healthChecker.getCachedInfo()).thenReturn(parentInfo);
         TransportMonitoringTarget target = new TransportMonitoringTarget();
         target.setCheckDomainIps(true);
-        target.setBaseUrl("tcp://127.0.0.1:1883"); // IP literal - deterministic, no real DNS lookup
-        target.setDevice(new org.thingsboard.monitoring.config.DeviceConfig()); // avoids an
-        // unrelated NPE in the pre-existing stopHealthChecker(healthChecker) call (out of scope here)
+        target.setBaseUrl("tcp://127.0.0.1:1883");
         when(healthChecker.getTarget()).thenReturn(target);
 
-        BaseHealthChecker<TransportMonitoringConfig, TransportMonitoringTarget> current =
-                mock(BaseHealthChecker.class);
-        BaseHealthChecker<TransportMonitoringConfig, TransportMonitoringTarget> decommissioned =
-                mock(BaseHealthChecker.class);
-        Object decommissionedInfo = new Object();
-        when(decommissioned.getCachedInfo()).thenReturn(decommissionedInfo);
-        TransportMonitoringTarget decommissionedTarget = new TransportMonitoringTarget();
-        decommissionedTarget.setDevice(new org.thingsboard.monitoring.config.DeviceConfig());
-        UUID deviceId = UUID.randomUUID();
-        decommissionedTarget.getDevice().setId(deviceId.toString());
-        List<UUID> devices = new LinkedList<>(List.of(deviceId));
-        ReflectionTestUtils.setField(service, "devices", devices);
-        when(decommissioned.getTarget()).thenReturn(decommissionedTarget);
-        if (cleanupFails) {
-            doThrow(new IllegalStateException("disconnect failed")).when(decommissioned).destroyClient();
+        BaseHealthChecker<TransportMonitoringConfig, TransportMonitoringTarget> current = mock(BaseHealthChecker.class);
+        when(current.getTarget()).thenReturn(new TransportMonitoringTarget());
+        Map<String, BaseHealthChecker<TransportMonitoringConfig, TransportMonitoringTarget>> associates = new HashMap<>();
+        associates.put(target.getBaseUrl(), current);
+        Map<String, BaseHealthChecker<TransportMonitoringConfig, TransportMonitoringTarget>> retired = new HashMap<>();
+        List<UUID> devices = new LinkedList<>();
+        List<Exception> cleanupFailures = new LinkedList<>();
+        for (String url : List.of("tcp://127.0.0.2:1883", "tcp://127.0.0.3:1883")) {
+            BaseHealthChecker<TransportMonitoringConfig, TransportMonitoringTarget> associate = mock(BaseHealthChecker.class);
+            TransportMonitoringTarget associateTarget = new TransportMonitoringTarget();
+            UUID deviceId = UUID.randomUUID();
+            associateTarget.setDevice(new DeviceConfig());
+            associateTarget.getDevice().setId(deviceId.toString());
+            when(associate.getTarget()).thenReturn(associateTarget);
+            when(associate.getCachedInfo()).thenReturn(url);
+            if (cleanupFails) {
+                Exception cleanupFailure = new IllegalStateException(url);
+                doThrow(cleanupFailure).when(associate).destroyClient();
+                cleanupFailures.add(cleanupFailure);
+            }
+            retired.put(url, associate);
+            devices.add(deviceId);
         }
-
-        TransportMonitoringTarget currentTarget = new TransportMonitoringTarget();
-        when(current.getTarget()).thenReturn(currentTarget);
-
-        java.util.Map<String, BaseHealthChecker<TransportMonitoringConfig, TransportMonitoringTarget>> associates =
-                new java.util.HashMap<>();
-        associates.put("tcp://127.0.0.1:1883", current); // still resolves - untouched by reconciliation
-        associates.put("old-decommissioned-ip", decommissioned); // no longer resolves - must be removed
+        associates.putAll(retired);
         when(healthChecker.getAssociates()).thenReturn(associates);
-
+        ReflectionTestUtils.setField(service, "devices", devices);
         givenHealthyLoginAndWs();
 
-        runChecksAndDrainProbes(3);
+        runChecksAndDrainProbes(4);
 
-        verify(probeMetricsRecorder).removeProbe(eq(decommissionedInfo), eq(ProbeMetricsRecorder.Removal.PERMANENT));
-        verify(probeMetricsRecorder).removeAcceptedProbe(eq(decommissionedInfo), eq(ProbeMetricsRecorder.Removal.PERMANENT));
-        assertThat(associates).doesNotContainValue(decommissioned);
-        assertThat(devices).doesNotContain(deviceId);
-        verify(probeMetricsRecorder, never()).removeProbe(eq(decommissionedInfo), eq(ProbeMetricsRecorder.Removal.STALE_THIS_CYCLE));
-        // the fix under test: stopHealthChecker()-equivalent behavior (destroyClient()) must be invoked
-        // on the retired ASSOCIATE, never on the parent healthChecker or the still-current associate
-        verify(decommissioned).destroyClient();
+        assertThat(associates).containsExactlyEntriesOf(Map.of(target.getBaseUrl(), current));
+        assertThat(devices).isEmpty();
         verify(current, never()).destroyClient();
         verify(healthChecker, never()).destroyClient();
-        // decommissioned's own flattened slot comes later this same cycle, after it's already been
-        // retired by healthChecker's reconciliation pass above - it must be skipped as no-longer-live,
-        // not re-probed (which would resurrect a probe_success gauge for a target that no longer exists)
-        verify(decommissioned, never()).check(any());
+        for (var entry : retired.entrySet()) {
+            verify(entry.getValue()).destroyClient();
+            verify(entry.getValue(), never()).check(any());
+            verify(probeMetricsRecorder).removeProbe(entry.getKey(), ProbeMetricsRecorder.Removal.PERMANENT);
+            verify(probeMetricsRecorder).removeAcceptedProbe(entry.getKey(), ProbeMetricsRecorder.Removal.PERMANENT);
+            verify(probeMetricsRecorder, never()).removeProbe(entry.getKey(), ProbeMetricsRecorder.Removal.STALE_THIS_CYCLE);
+        }
+        if (cleanupFails) {
+            ArgumentCaptor<Exception> failure = ArgumentCaptor.forClass(Exception.class);
+            verify(reporter).serviceFailure(argThat(key -> key.toString().equals(parentInfo + " (DNS)")), failure.capture());
+            assertThat(failure.getValue().getSuppressed()).hasSize(1);
+            assertThat(List.of(failure.getValue(), failure.getValue().getSuppressed()[0]))
+                    .containsExactlyInAnyOrderElementsOf(cleanupFailures);
+        }
     }
 
     @Test

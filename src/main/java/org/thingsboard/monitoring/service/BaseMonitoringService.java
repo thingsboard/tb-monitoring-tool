@@ -378,18 +378,29 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
                 changed = true;
             }
         }
+        Exception cleanupFailure = null;
         for (String url : prevAssociatedUrls) {
             if (!associatedUrls.contains(url)) {
                 BaseHealthChecker<C, T> retiredAssociate = associates.remove(url);
-                // remove the metric before stopHealthChecker(), which can throw and skip everything after it
                 probeMetricsRecorder.removeProbe(retiredAssociate.getCachedInfo(), ProbeMetricsRecorder.Removal.PERMANENT);
                 probeMetricsRecorder.removeAcceptedProbe(retiredAssociate.getCachedInfo(), ProbeMetricsRecorder.Removal.PERMANENT);
-                stopHealthChecker(retiredAssociate);
+                try {
+                    stopHealthChecker(retiredAssociate);
+                } catch (Exception e) {
+                    if (cleanupFailure == null) {
+                        cleanupFailure = e;
+                    } else if (cleanupFailure != e) {
+                        cleanupFailure.addSuppressed(e);
+                    }
+                }
                 changed = true;
             }
         }
         if (changed) {
             log.info("Updated IPs for {}: {} (old list: {})", target.getBaseUrl(), associatedUrls, prevAssociatedUrls);
+        }
+        if (cleanupFailure != null) {
+            throw cleanupFailure;
         }
     }
 

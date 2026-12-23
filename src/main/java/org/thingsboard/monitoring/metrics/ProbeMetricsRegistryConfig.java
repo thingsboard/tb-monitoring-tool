@@ -19,6 +19,7 @@ import com.sun.net.httpserver.HttpServer;
 import io.micrometer.core.instrument.Clock;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.composite.CompositeMeterRegistry;
+import io.micrometer.core.ipc.http.HttpSender;
 import io.micrometer.core.ipc.http.HttpUrlConnectionSender;
 import io.micrometer.prometheusmetrics.PrometheusConfig;
 import io.micrometer.prometheusmetrics.PrometheusMeterRegistry;
@@ -109,34 +110,45 @@ public class ProbeMetricsRegistryConfig {
                 return attributes;
             }
         };
-        OtlpMetricsSender sender = sampleSender(new OtlpHttpMetricsSender(new HttpUrlConnectionSender()), samples);
+        OtlpMetricsSender sender = new OtlpHttpMetricsSender(sampleSender(new HttpUrlConnectionSender(), samples));
         if (alertingEnabled) {
             sender = withAlerting(sender, reporter);
         }
         return OtlpMeterRegistry.builder(otlpConfig).clock(Clock.SYSTEM).metricsSender(sender).build();
     }
 
-    private static OtlpMetricsSender sampleSender(OtlpMetricsSender delegate, OtlpSamples samples) {
+    private static HttpSender sampleSender(HttpSender delegate, OtlpSamples samples) {
         return request -> {
-            List<OtlpSamples.Sample> batch = samples.snapshot();
-            Map<String, Gauge.Builder> gauges = new HashMap<>();
-            for (var sample : batch) {
-                gauges.computeIfAbsent(sample.name(), k -> Gauge.newBuilder()).addDataPoints(sample.point());
-            }
-
             // Micrometer emits one scope per request. Replace its latest-value gauges with actual probe samples.
-            var payload = ExportMetricsServiceRequest.parseFrom(request.getMetricsData()).toBuilder();
+            var payload = ExportMetricsServiceRequest.parseFrom(request.getEntity()).toBuilder();
             ScopeMetrics.Builder scope = payload.getResourceMetricsBuilder(0).getScopeMetricsBuilder(0);
             List<Metric> otherMetrics = scope.getMetricsList().stream().filter(metric -> !metric.hasGauge()).toList();
-            scope.clearMetrics().addAllMetrics(otherMetrics);
-            gauges.forEach((name, gauge) -> scope.addMetrics(Metric.newBuilder().setName(name).setGauge(gauge)));
+            List<OtlpSamples.Sample> remaining = samples.snapshot();
+            int limit = 1_000;
+            while (true) {
+                var batch = remaining.subList(0, Math.min(remaining.size(), limit));
+                Map<String, Gauge.Builder> gauges = new HashMap<>();
+                for (var sample : batch) {
+                    gauges.computeIfAbsent(sample.name(), k -> Gauge.newBuilder()).addDataPoints(sample.point());
+                }
+                scope.clearMetrics().addAllMetrics(otherMetrics);
+                gauges.forEach((name, gauge) -> scope.addMetrics(Metric.newBuilder().setName(name).setGauge(gauge)));
 
-            delegate.send(OtlpMetricsSender.Request.builder(payload.build().toByteArray())
-                    .address(request.getAddress())
-                    .headers(request.getHeaders())
-                    .build());
-            if (!batch.isEmpty()) {
+                var response = delegate.send(new HttpSender.Request(request.getUrl(), payload.build().toByteArray(),
+                        request.getMethod(), request.getRequestHeaders()));
+                if (response.code() == 413 && batch.size() > 1) {
+                    limit = batch.size() / 2;
+                    continue;
+                }
+                if (!response.isSuccessful() || batch.isEmpty()) {
+                    return response;
+                }
                 samples.acknowledge(batch.getLast().point().getTimeUnixNano());
+                if (batch.size() == remaining.size()) {
+                    return response;
+                }
+                remaining = remaining.subList(batch.size(), remaining.size());
+                otherMetrics = List.of();
             }
         };
     }

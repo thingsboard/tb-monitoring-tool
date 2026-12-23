@@ -54,6 +54,10 @@ class RecordingWsServer extends WebSocketServer {
         return message;
     }
 
+    boolean hasReceivedMessages() {
+        return !received.isEmpty();
+    }
+
     @Override
     public void onOpen(WebSocket conn, ClientHandshake handshake) {
     }

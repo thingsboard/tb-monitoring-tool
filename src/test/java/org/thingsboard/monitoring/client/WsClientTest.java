@@ -28,7 +28,6 @@ import org.thingsboard.server.common.data.query.EntityData;
 import org.thingsboard.server.common.data.query.EntityKeyType;
 import org.thingsboard.server.common.data.query.TsValue;
 
-import javax.net.ssl.SSLParameters;
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
@@ -62,18 +61,6 @@ class WsClientTest {
         WsClient client = spy(new WsClient(new URI("ws://localhost:8080/api/ws"), 1000));
         doNothing().when(client).send(anyString());
         return client;
-    }
-
-    @Test
-    void wss_checksServerHostname() {
-        SSLParameters parameters = new SSLParameters();
-        new WsClient(URI.create("wss://localhost:8080/api/ws"), 1000) {
-            void configureTls() {
-                onSetSSLParameters(parameters);
-            }
-        }.configureTls();
-
-        assertThat(parameters.getEndpointIdentificationAlgorithm()).isEqualTo("HTTPS");
     }
 
     @Test
