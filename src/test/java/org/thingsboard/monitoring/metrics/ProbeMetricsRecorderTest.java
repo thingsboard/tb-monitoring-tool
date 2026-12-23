@@ -205,6 +205,15 @@ public class ProbeMetricsRecorderTest {
     }
 
     @Test
+    public void apiKeyCheck_mapsToSameLoginTagAsLogin() {
+        ProbeMetricsRecorder recorder = recorder(true);
+        recorder.recordProbe(MonitoredServiceKey.API_KEY_CHECK, true);
+
+        assertThat(registry.get("probe_success")
+                .tags("check", "login", "endpoint", "acme.example.com:443/api/auth/login").gauge().value()).isEqualTo(1d);
+    }
+
+    @Test
     public void ws_mapsToWsProtocolWithHostPortEndpointFromWsBaseUrl() {
         ProbeMetricsRecorder recorder = recorder(true);
         recorder.recordProbe(MonitoredServiceKey.WS, true);

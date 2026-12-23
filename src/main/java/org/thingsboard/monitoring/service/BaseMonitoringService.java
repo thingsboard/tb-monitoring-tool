@@ -31,6 +31,7 @@ import org.thingsboard.monitoring.config.MonitoringTarget;
 import org.thingsboard.monitoring.data.Latencies;
 import org.thingsboard.monitoring.data.MonitoredServiceKey;
 import org.thingsboard.monitoring.data.ServiceFailureException;
+import org.thingsboard.monitoring.data.cmd.AuthCmd;
 import org.thingsboard.monitoring.data.notification.ShortNameProvider;
 import org.thingsboard.monitoring.metrics.ProbeMetricsRecorder;
 import org.thingsboard.monitoring.util.TbStopWatch;
@@ -161,56 +162,57 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
             probeMetricsRecorder.startCycle();
             probeMetricsRecorder.recordHeartbeat();
 
-            String accessToken;
+            boolean apiKeyMode = tbClient.getAuthMode() == TbClient.AuthMode.API_KEY;
+            String loginServiceKey = apiKeyMode ? MonitoredServiceKey.API_KEY_CHECK : MonitoredServiceKey.LOGIN;
+            String loginJwt = null;
             boolean loginSuccess = false;
             try {
                 stopWatch.start();
-                accessToken = tbClient.logIn();
+                if (apiKeyMode) {
+                    tbClient.requireUser();
+                } else {
+                    loginJwt = tbClient.logIn();
+                }
                 long loginLatencyNanos = stopWatch.getTime();
                 reporter.reportLatency(Latencies.LOG_IN, loginLatencyNanos);
-                probeMetricsRecorder.recordActionDuration(MonitoredServiceKey.LOGIN, ProbeMetricsRecorder.ACTION_REQUEST, loginLatencyNanos);
-                reporter.serviceIsOk(MonitoredServiceKey.LOGIN);
+                probeMetricsRecorder.recordActionDuration(loginServiceKey, ProbeMetricsRecorder.ACTION_REQUEST, loginLatencyNanos);
+                reporter.serviceIsOk(loginServiceKey);
                 loginSuccess = true;
             } catch (Exception e) {
-                reporter.serviceFailure(MonitoredServiceKey.LOGIN, e);
-                probeMetricsRecorder.removeActionDuration(MonitoredServiceKey.LOGIN, ProbeMetricsRecorder.ACTION_REQUEST);
+                reporter.serviceFailure(loginServiceKey, e);
+                probeMetricsRecorder.removeActionDuration(loginServiceKey, ProbeMetricsRecorder.ACTION_REQUEST);
+                // WS and transport checks never ran this cycle - clear their gauges instead of
+                // leaving last cycle's value stale, then fall back to the WS-independent signal
                 probeMetricsRecorder.removeProbe(MonitoredServiceKey.WS, ProbeMetricsRecorder.Removal.STALE_THIS_CYCLE);
                 fallBackToAcceptedChecks();
                 return;
             } finally {
-                probeMetricsRecorder.recordProbe(MonitoredServiceKey.LOGIN, loginSuccess);
+                probeMetricsRecorder.recordProbe(loginServiceKey, loginSuccess);
             }
 
-            WsClient ws;
+            WsSession wsSession;
             try {
-                ws = wsClientFactory.createClient(accessToken);
-                activeWs.set(ws);
-                reporter.serviceIsOk(MonitoredServiceKey.WS_CONNECT);
-            } catch (Exception e) {
-                reporter.serviceFailure(MonitoredServiceKey.WS_CONNECT, e);
-                probeMetricsRecorder.removeActionDuration(MonitoredServiceKey.WS, ProbeMetricsRecorder.ACTION_CONNECT);
+                wsSession = openWsSession(apiKeyMode, loginJwt);
+            } catch (ServiceFailureException e) {
+                reporter.serviceFailure(e.getServiceKey(), e);
+                if (MonitoredServiceKey.WS_SUBSCRIBE.equals(e.getServiceKey())) {
+                    reporter.serviceIsOk(MonitoredServiceKey.WS_CONNECT);
+                } else if (MonitoredServiceKey.WS_CONNECT.equals(e.getServiceKey())) {
+                    probeMetricsRecorder.removeActionDuration(MonitoredServiceKey.WS, ProbeMetricsRecorder.ACTION_CONNECT);
+                }
                 probeMetricsRecorder.removeActionDuration(MonitoredServiceKey.WS, ProbeMetricsRecorder.ACTION_SUBSCRIBE);
                 probeMetricsRecorder.recordProbe(MonitoredServiceKey.WS, false);
                 fallBackToAcceptedChecks();
                 return;
             }
+            reporter.serviceIsOk(MonitoredServiceKey.WS_CONNECT);
+            reporter.reportLatency(Latencies.WS_SUBSCRIBE, wsSession.subscribeLatencyNanos());
+            probeMetricsRecorder.recordActionDuration(MonitoredServiceKey.WS, ProbeMetricsRecorder.ACTION_SUBSCRIBE, wsSession.subscribeLatencyNanos());
+            reporter.serviceIsOk(MonitoredServiceKey.WS_SUBSCRIBE);
+            probeMetricsRecorder.recordProbe(MonitoredServiceKey.WS, true);
 
-            try {
-                stopWatch.start();
-                ws.subscribeForTelemetry(devices, getTestTelemetryKeys()).waitForReply();
-                long subscribeLatencyNanos = stopWatch.getTime();
-                reporter.reportLatency(Latencies.WS_SUBSCRIBE, subscribeLatencyNanos);
-                probeMetricsRecorder.recordActionDuration(MonitoredServiceKey.WS, ProbeMetricsRecorder.ACTION_SUBSCRIBE, subscribeLatencyNanos);
-                reporter.serviceIsOk(MonitoredServiceKey.WS_SUBSCRIBE);
-                probeMetricsRecorder.recordProbe(MonitoredServiceKey.WS, true);
-            } catch (Exception e) {
-                reporter.serviceFailure(MonitoredServiceKey.WS_SUBSCRIBE, e);
-                probeMetricsRecorder.removeActionDuration(MonitoredServiceKey.WS, ProbeMetricsRecorder.ACTION_SUBSCRIBE);
-                probeMetricsRecorder.recordProbe(MonitoredServiceKey.WS, false);
-                closeQuietly(ws);
-                fallBackToAcceptedChecks();
-                return;
-            }
+            WsClient ws = wsSession.client();
+            activeWs.set(ws);
 
             try {
                 reporter.reportLatencies();
@@ -529,5 +531,72 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
     protected abstract T createTarget(String baseUrl);
 
     protected abstract String getName();
+
+    private record WsSession(WsClient client, long subscribeLatencyNanos) {}
+
+    // API key mode: authenticate WS with the key itself and, only if the server closes the socket on it
+    // (pre-4.4), retry once with a JWT; if the server also closes on that JWT, it is likely a dead cached
+    // one, so mint a fresh one and try once more
+    private WsSession openWsSession(boolean apiKeyMode, String loginJwt) {
+        if (!apiKeyMode) {
+            return connectAndSubscribe(AuthCmd.token(loginJwt));
+        }
+        try {
+            return connectAndSubscribe(tbClient.apiKeyAuthCmd());
+        } catch (ServiceFailureException apiKeyFailure) {
+            if (!(apiKeyFailure.getCause() instanceof WsClient.ClosedException)) {
+                throw apiKeyFailure;
+            }
+            log.debug("WS closed on the API key, retrying with a JWT", apiKeyFailure);
+            ServiceFailureException jwtFailure = null;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                try {
+                    return connectWithJwt();
+                } catch (ServiceFailureException e) {
+                    jwtFailure = e;
+                    if (attempt == 1 || !(e.getCause() instanceof WsClient.ClosedException)) {
+                        break;
+                    }
+                    tbClient.clearImpersonatedJwt();
+                }
+            }
+            throw fallbackFailure(jwtFailure.getServiceKey(), apiKeyFailure, jwtFailure);
+        }
+    }
+
+    private WsSession connectWithJwt() {
+        String jwt;
+        try {
+            jwt = tbClient.getImpersonatedJwt();
+        } catch (Exception e) {
+            throw new ServiceFailureException(MonitoredServiceKey.WS_CONNECT, e);
+        }
+        return connectAndSubscribe(AuthCmd.token(jwt));
+    }
+
+    private static ServiceFailureException fallbackFailure(Object serviceKey, Exception apiKeyFailure, Exception jwtFailure) {
+        ServiceFailureException failure = new ServiceFailureException(serviceKey, "WS auth with the API key failed ("
+                + apiKeyFailure.getMessage() + "), then the JWT fallback failed (" + jwtFailure.getMessage() + ")");
+        failure.initCause(jwtFailure);
+        failure.addSuppressed(apiKeyFailure);
+        return failure;
+    }
+
+    private WsSession connectAndSubscribe(AuthCmd authCmd) {
+        String stage = MonitoredServiceKey.WS_CONNECT;
+        WsClient client = null;
+        try {
+            client = wsClientFactory.createClient(authCmd);
+            stage = MonitoredServiceKey.WS_SUBSCRIBE;
+            stopWatch.start();
+            client.subscribeForTelemetry(devices, getTestTelemetryKeys()).waitForReply();
+            return new WsSession(client, stopWatch.getTime());
+        } catch (Exception e) {
+            if (client != null) {
+                client.close();
+            }
+            throw new ServiceFailureException(stage, e);
+        }
+    }
 
 }

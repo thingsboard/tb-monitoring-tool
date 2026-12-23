@@ -67,6 +67,15 @@ export COAP_TRANSPORT_BASE_URL=coap://your-tb-instance:5683
 java -jar target/tb-monitoring-*.jar
 ```
 
+To authenticate with an API key instead of username/password, set `REST_AUTH_API_KEY` (it wins over
+`REST_AUTH_USERNAME`/`REST_AUTH_PASSWORD`). WS authenticates with the key directly on server 4.4+; on
+older servers it falls back to a JWT from `GET /api/user/{id}/token` (token access must be enabled for
+that account). Set `REST_AUTH_API_KEY_DESCRIPTION` to the key's description to get expiry warnings
+(`REST_AUTH_API_KEY_EXPIRY_WARNING_DAYS`, default 7).
+
+WS checks authenticate with a message on `/api/ws` for every auth type, which needs ThingsBoard 3.6.2+;
+there is no fallback to the old `?token=` endpoint.
+
 JVM tuning (heap, GC, etc.) - set `JDK_JAVA_OPTIONS`, which the `java` launcher itself reads
 natively (JDK 9+):
 

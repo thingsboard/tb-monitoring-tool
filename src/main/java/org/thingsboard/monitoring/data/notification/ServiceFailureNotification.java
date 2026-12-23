@@ -45,7 +45,8 @@ public class ServiceFailureNotification implements Notification {
             }
         }
         if (errorMsg == null) {
-            errorMsg = error.getClass().getSimpleName();
+            // the root cause's class, not the wrapper's: "ServiceFailureException" alone says nothing
+            errorMsg = ExceptionUtils.getRootCause(error).getClass().getSimpleName();
         }
         errorMsg = stripResponseBody(errorMsg);
         errorMsg = linkifyRequestUrl(errorMsg);

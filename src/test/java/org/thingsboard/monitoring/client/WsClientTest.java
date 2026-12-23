@@ -1,0 +1,247 @@
+/**
+ * Copyright © 2016-2026 The Thingsboard Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.thingsboard.monitoring.client;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.thingsboard.common.util.JacksonUtil;
+import org.thingsboard.monitoring.data.cmd.AuthCmd;
+import org.thingsboard.monitoring.data.cmd.CmdsWrapper;
+import org.thingsboard.monitoring.data.cmd.EntityDataCmd;
+import org.thingsboard.monitoring.data.cmd.EntityDataUpdate;
+import org.thingsboard.server.common.data.id.DeviceId;
+import org.thingsboard.server.common.data.query.EntityData;
+import org.thingsboard.server.common.data.query.EntityKeyType;
+import org.thingsboard.server.common.data.query.TsValue;
+
+import java.net.URI;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
+
+class WsClientTest {
+
+    private RecordingWsServer server;
+    private WsClient client;
+
+    @AfterEach
+    void tearDown() throws Exception {
+        if (client != null && client.isOpen()) {
+            client.closeBlocking();
+        }
+        if (server != null) {
+            server.stop(1000);
+        }
+    }
+
+    private WsClient newClient() throws Exception {
+        WsClient client = spy(new WsClient(new URI("ws://localhost:8080/api/ws"), 1000));
+        doNothing().when(client).send(anyString());
+        return client;
+    }
+
+    @Test
+    void authenticate_sendsAuthCmdWithTokenSet() throws Exception {
+        WsClient client = newClient();
+
+        client.authenticate(AuthCmd.token("jwt-token"));
+
+        String json = captureSentJson(client);
+        assertThat(json).contains("\"token\"");
+
+        CmdsWrapper wrapper = JacksonUtil.fromString(json, CmdsWrapper.class);
+        assertThat(wrapper.getAuthCmd()).isNotNull();
+        assertThat(wrapper.getAuthCmd().getToken()).isEqualTo("jwt-token");
+        assertThat(wrapper.getCmds()).isNull();
+    }
+
+    @Test
+    void authenticate_withToken_omitsApiKeyProperty() throws Exception {
+        WsClient client = newClient();
+
+        client.authenticate(AuthCmd.token("jwt-token"));
+
+        assertThat(captureSentJson(client)).doesNotContain("apiKey");
+    }
+
+    @Test
+    void authenticate_withApiKey_sendsApiKeyAndOmitsToken() throws Exception {
+        WsClient client = newClient();
+
+        client.authenticate(AuthCmd.apiKey("my-api-key"));
+
+        String json = captureSentJson(client);
+        assertThat(json).doesNotContain("\"token\"");
+        assertThat(JacksonUtil.fromString(json, CmdsWrapper.class).getAuthCmd().getApiKey()).isEqualTo("my-api-key");
+    }
+
+    // real socket tests below - a mocked send() can't catch a wrong frame ordering or a
+    // serialization shape that only breaks against an actual peer
+
+    private WsClient connectRealClient() throws Exception {
+        return connectRealClient(2000);
+    }
+
+    private WsClient connectRealClient(int requestTimeoutMs) throws Exception {
+        server = new RecordingWsServer();
+        server.start();
+        server.awaitStart();
+        WsClient client = new WsClient(new URI("ws://localhost:" + server.getPort() + "/api/ws"), requestTimeoutMs);
+        if (!client.connectBlocking(2000, TimeUnit.MILLISECONDS)) {
+            throw new IllegalStateException("Test client failed to connect to the embedded WS server");
+        }
+        this.client = client;
+        return client;
+    }
+
+    @Test
+    void realConnection_serverClosesOnRejectedAuth_waitForReplyFailsFastWithCloseInfo() throws Exception {
+        WsClient client = connectRealClient();
+        server.onMessage((conn, message) -> conn.close(1007, "bad key"));
+
+        long start = System.nanoTime();
+        assertThatThrownBy(() -> {
+            client.authenticate(AuthCmd.apiKey("my-api-key"));
+            client.subscribeForTelemetry(List.of(UUID.randomUUID()), List.of("temperature")).waitForReply();
+        }).isInstanceOf(WsClient.ClosedException.class);
+
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofMillis(1500));
+    }
+
+    @Test
+    void realConnection_serverClosesBeforeReply_waitForReplyReportsCloseCodeAndReason() throws Exception {
+        WsClient client = connectRealClient();
+        server.onMessage((conn, message) -> conn.close(1007, "bad key"));
+
+        client.subscribeForTelemetry(List.of(UUID.randomUUID()), List.of("temperature"));
+
+        assertThatThrownBy(client::waitForReply)
+                .isInstanceOf(WsClient.ClosedException.class)
+                .hasMessageContaining("code=1007")
+                .hasMessageContaining("bad key");
+    }
+
+    @Test
+    void realConnection_sendFailsForAnotherReason_throwsPlainIllegalStateExceptionWithCause() throws Exception {
+        WsClient client = connectRealClient();
+
+        assertThatThrownBy(() -> client.send((String) null))
+                .isExactlyInstanceOf(IllegalStateException.class)
+                .hasMessageStartingWith("Failed to send WS message")
+                .hasCauseInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void realConnection_noReplyWithinTimeout_throwsTimeoutWithoutCloseInfo() throws Exception {
+        WsClient client = connectRealClient(200);
+
+        client.send("{}");
+
+        assertThatThrownBy(client::waitForReply)
+                .isExactlyInstanceOf(IllegalStateException.class)
+                .hasMessage("No WS reply arrived within 200 ms");
+    }
+
+    @Test
+    void realConnection_closedBeforeAnyRequest_sendReportsCloseCodeAndReason() throws Exception {
+        WsClient client = connectRealClient();
+        client.closeBlocking();
+
+        assertThatThrownBy(() -> client.send("{}"))
+                .isInstanceOf(WsClient.ClosedException.class)
+                .hasMessageContaining("WebSocket closed (code=1000");
+    }
+
+    @Test
+    void subscribeForTelemetry_sendsCmdsListWithEntityDataTypeDiscriminator() throws Exception {
+        WsClient client = newClient();
+
+        client.subscribeForTelemetry(List.of(UUID.randomUUID()), List.of("temperature"));
+
+        ArgumentCaptor<String> captor = ArgumentCaptor.forClass(String.class);
+        verify(client).send(captor.capture());
+        String json = captor.getValue();
+
+        assertThat(json).doesNotContain("entityDataCmds");
+        assertThat(json).contains("\"type\":\"" + EntityDataCmd.TYPE + "\"");
+
+        CmdsWrapper wrapper = JacksonUtil.fromString(json, CmdsWrapper.class);
+        assertThat(wrapper.getAuthCmd()).isNull();
+        assertThat(wrapper.getCmds()).hasSize(1);
+        assertThat(wrapper.getCmds().get(0).getLatestCmd().getKeys()).hasSize(1);
+    }
+
+    private String captureSentJson(WsClient client) {
+        ArgumentCaptor<String> captor = ArgumentCaptor.forClass(String.class);
+        verify(client).send(captor.capture());
+        return captor.getValue();
+    }
+
+    @Test
+    void realConnection_authenticateGoesOutBeforeSubscribe() throws Exception {
+        WsClient client = connectRealClient();
+
+        client.authenticate(AuthCmd.token("jwt-token"));
+        client.subscribeForTelemetry(List.of(UUID.randomUUID()), List.of("temperature"));
+
+        String first = server.awaitMessage();
+        String second = server.awaitMessage();
+
+        assertThat(JacksonUtil.fromString(first, CmdsWrapper.class).getAuthCmd().getToken())
+                .as("first frame must be the auth command")
+                .isEqualTo("jwt-token");
+        assertThat(JacksonUtil.fromString(second, CmdsWrapper.class).getCmds())
+                .as("second frame must be the subscribe command")
+                .isNotNull();
+    }
+
+    @Test
+    void realConnection_subscribeForTelemetry_roundTripsEntityDataUpdate() throws Exception {
+        WsClient client = connectRealClient();
+        UUID deviceId = UUID.randomUUID();
+        server.onMessage((conn, message) -> conn.send(entityDataUpdateJson(deviceId, "42")));
+
+        client.registerWaitForUpdates(1);
+        client.subscribeForTelemetry(List.of(deviceId), List.of("temperature"));
+
+        String received = server.awaitMessage();
+        assertThat(received).contains("\"type\":\"" + EntityDataCmd.TYPE + "\"");
+
+        List<?> updates = client.waitForUpdates(2000);
+        assertThat(updates).isNotNull().isNotEmpty();
+        assertThat(client.getLatest(deviceId)).containsEntry("temperature", "42");
+    }
+
+    private static String entityDataUpdateJson(UUID deviceId, String value) {
+        EntityData entityData = new EntityData(new DeviceId(deviceId), false, true,
+                Map.of(EntityKeyType.TIME_SERIES, Map.of("temperature", new TsValue(System.currentTimeMillis(), value))),
+                null);
+        EntityDataUpdate update = new EntityDataUpdate();
+        update.setUpdate(List.of(entityData));
+        return JacksonUtil.toString(update);
+    }
+
+}

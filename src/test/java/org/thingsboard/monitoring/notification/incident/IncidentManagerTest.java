@@ -34,7 +34,7 @@ class IncidentManagerTest {
     @BeforeEach
     void setUp() {
         transport = new RecordingTransport();
-        manager = new IncidentManager(transport, 3600L, "tbqa", false);
+        manager = new IncidentManager(transport, 3600L, 0L, "tbqa", false);
     }
 
     @AfterEach
@@ -165,7 +165,7 @@ class IncidentManagerTest {
     void doesNotAutoResolveWhileServicesAreStillFailing() throws Exception {
         manager.shutdown();
         transport = new RecordingTransport();
-        manager = new IncidentManager(transport, 1L, "tbqa", false);
+        manager = new IncidentManager(transport, 1L, 0L, "tbqa", false);
 
         manager.sendAlert("CoAP failure", List.of(AffectedService.failing("CoAP", 1)));
         Thread.sleep(1500);
@@ -182,14 +182,80 @@ class IncidentManagerTest {
                 .anyMatch(t -> t.contains(":white_check_mark:"));
     }
 
+    @Test
+    void repostMovesIncidentToNewMessageAndThread() {
+        manager.sendAlert("CoAP failure", List.of(AffectedService.failing("CoAP", 1)));
+        manager.repostIncident();
+
+        assertThat(transport.incidents).hasSize(2);
+        assertThat(transport.incidents.get(1)).contains(":rotating_light:").contains(":red_circle: CoAP (1)");
+        assertThat(transport.updates).containsExactly(new RecordingTransport.Message("thread-1",
+                transport.incidents.get(1) + " | continued in a new message :arrow_down:"));
+
+        manager.sendAlert("CoAP repeat", List.of(AffectedService.failing("CoAP", 2)));
+        manager.resolveIncident();
+
+        assertThat(transport.replies).last().extracting(RecordingTransport.Message::threadId).isEqualTo("thread-2");
+        assertThat(transport.updates.subList(1, transport.updates.size()))
+                .extracting(RecordingTransport.Message::threadId)
+                .containsOnly("thread-2");
+        assertThat(transport.updates).last()
+                .extracting(RecordingTransport.Message::text)
+                .asString()
+                .contains(":white_check_mark:");
+    }
+
+    @Test
+    void failedRepostKeepsCurrentThread() {
+        manager.sendAlert("CoAP failure", List.of(AffectedService.failing("CoAP", 1)));
+        transport.failPosts = true;
+        manager.repostIncident();
+        transport.failPosts = false;
+        manager.sendAlert("CoAP repeat", List.of(AffectedService.failing("CoAP", 1)));
+
+        assertThat(transport.incidents).hasSize(1);
+        assertThat(transport.updates).isEmpty();
+        assertThat(transport.replies).extracting(RecordingTransport.Message::threadId).containsOnly("thread-1");
+    }
+
+    @Test
+    void repostSkippedWhileWaitingToAutoResolve() {
+        manager.sendAlert("CoAP failure", List.of(AffectedService.failing("CoAP", 1)));
+        manager.sendAlert("CoAP is OK", List.of(AffectedService.recovered("CoAP")));
+        manager.repostIncident();
+
+        assertThat(transport.incidents).hasSize(1);
+    }
+
+    @Test
+    void repostRunsOnScheduleUntilResolved() throws Exception {
+        manager.shutdown();
+        transport = new RecordingTransport();
+        manager = new IncidentManager(transport, 3600L, 1L, "tbqa", false);
+
+        manager.sendAlert("CoAP failure", List.of(AffectedService.failing("CoAP", 1)));
+        Thread.sleep(1500);
+        manager.resolveIncident();
+        assertThat(transport.incidents).hasSize(2);
+
+        // An uncancelled timer from the first incident would repost this one ~0.5s in, before its own 1s tick.
+        manager.sendAlert("WS failure", List.of(AffectedService.failing("WS Connect", 1)));
+        Thread.sleep(700);
+        assertThat(transport.incidents).hasSize(3);
+    }
+
     private static class RecordingTransport implements IncidentTransport {
         private final AtomicInteger threadCounter = new AtomicInteger();
         final java.util.List<String> incidents = new java.util.ArrayList<>();
         final java.util.List<Message> replies = new java.util.ArrayList<>();
         final java.util.List<Message> updates = new java.util.ArrayList<>();
+        volatile boolean failPosts;
 
         @Override
         public String postIncident(String text) {
+            if (failPosts) {
+                throw new RuntimeException("post failed");
+            }
             incidents.add(text);
             return "thread-" + threadCounter.incrementAndGet();
         }

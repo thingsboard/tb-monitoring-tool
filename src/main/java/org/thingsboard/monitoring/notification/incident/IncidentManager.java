@@ -41,6 +41,7 @@ public class IncidentManager {
 
     private final IncidentTransport transport;
     private final long resolutionTimeoutSeconds;
+    private final long repostIntervalSeconds;
     private final String messagePrefix;
     private final boolean tagChannel;
     private final ScheduledExecutorService scheduler;
@@ -48,16 +49,18 @@ public class IncidentManager {
     private String activeIncidentThreadId;
     private ScheduledFuture<?> resolutionTask;
     private ScheduledFuture<?> durationUpdateTask;
+    private ScheduledFuture<?> repostTask;
     private Instant incidentStartTime;
     private Instant lastAlertTime;
     private final Map<String, Integer> failingServices = new LinkedHashMap<>();
     private final Map<String, Integer> recoveredServices = new LinkedHashMap<>();
     private final Set<String> highLatencyServices = new LinkedHashSet<>();
 
-    public IncidentManager(IncidentTransport transport, long resolutionTimeoutSeconds,
+    public IncidentManager(IncidentTransport transport, long resolutionTimeoutSeconds, long repostIntervalSeconds,
                            String messagePrefix, boolean tagChannel) {
         this.transport = transport;
         this.resolutionTimeoutSeconds = resolutionTimeoutSeconds;
+        this.repostIntervalSeconds = repostIntervalSeconds;
         this.messagePrefix = messagePrefix;
         this.tagChannel = tagChannel;
         this.scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -83,6 +86,9 @@ public class IncidentManager {
                 applyAffectedServices(affectedServices);
                 activeIncidentThreadId = transport.postIncident(buildOngoingMessageText());
                 startDurationUpdater();
+                if (repostIntervalSeconds > 0) {
+                    repostTask = scheduler.scheduleAtFixedRate(this::repostIncident, repostIntervalSeconds, repostIntervalSeconds, TimeUnit.SECONDS);
+                }
                 log.info("New incident created, thread id: {}", activeIncidentThreadId);
             } else if (applyAffectedServices(affectedServices)) {
                 safeUpdateHeader();
@@ -212,6 +218,29 @@ public class IncidentManager {
         }
     }
 
+    // Re-posts the header as a new channel message so a long incident doesn't get buried. Only the
+    // latest thread id is kept; the old header is finalized once and then forgotten.
+    synchronized void repostIncident() {
+        // Nothing failing means the incident is only waiting to auto-resolve; a fresh alarm header would be noise.
+        if (activeIncidentThreadId == null || failingServices.isEmpty()) {
+            return;
+        }
+        String oldThreadId = activeIncidentThreadId;
+        String text = buildOngoingMessageText();
+        try {
+            activeIncidentThreadId = transport.postIncident(text);
+        } catch (Exception e) {
+            log.error("Failed to repost incident, staying on thread {}", oldThreadId, e);
+            return;
+        }
+        log.info("Incident reposted, thread id: {} (was {})", activeIncidentThreadId, oldThreadId);
+        try {
+            transport.updateIncident(oldThreadId, text + " | continued in a new message :arrow_down:");
+        } catch (Exception e) {
+            log.error("Failed to mark incident thread {} as continued", oldThreadId, e);
+        }
+    }
+
     static String formatDuration(Duration duration) {
         long totalMinutes = duration.toMinutes();
         if (totalMinutes < 60) {
@@ -228,6 +257,10 @@ public class IncidentManager {
         }
         String threadId = activeIncidentThreadId;
         stopDurationUpdater();
+        if (repostTask != null) {
+            repostTask.cancel(false);
+            repostTask = null;
+        }
         String resolutionMessage = buildResolutionMessage();
         activeIncidentThreadId = null;
         resolutionTask = null;

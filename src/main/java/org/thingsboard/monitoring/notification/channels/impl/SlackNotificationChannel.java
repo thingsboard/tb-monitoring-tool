@@ -50,6 +50,9 @@ public class SlackNotificationChannel implements NotificationChannel {
     @Value("${monitoring.notifications.incident.resolution_timeout_s:}")
     private long resolutionTimeoutSeconds;
 
+    @Value("${monitoring.notifications.incident.repost_interval_s:0}")
+    private long repostIntervalSeconds;
+
     @Value("${monitoring.notifications.incident.tag_channel:}")
     private boolean tagChannel;
 
@@ -68,8 +71,9 @@ public class SlackNotificationChannel implements NotificationChannel {
             log.info("Slack API mode enabled (channel: {})", channelId);
             if (incidentEnabled) {
                 incidentManager = new IncidentManager(new SlackIncidentTransport(slackApiClient, channelId),
-                        resolutionTimeoutSeconds, messagePrefix, tagChannel);
-                log.info("Incident grouping enabled via Slack (resolution timeout: {}s)", resolutionTimeoutSeconds);
+                        resolutionTimeoutSeconds, repostIntervalSeconds, messagePrefix, tagChannel);
+                log.info("Incident grouping enabled via Slack (resolution timeout: {}s, repost interval: {}s)",
+                        resolutionTimeoutSeconds, repostIntervalSeconds);
             }
         } else {
             if (incidentEnabled) {

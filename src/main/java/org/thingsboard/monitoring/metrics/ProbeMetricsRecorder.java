@@ -286,7 +286,7 @@ public class ProbeMetricsRecorder {
         } else if (serviceKey instanceof IntegrationInfo integrationInfo) {
             return tagsFor(ProbeKey.of(integrationInfo),
                     () -> ProbeLabelResolver.resolveIntegrationLabels(integrationInfo.getType(), integrationInfo.getBaseUrl()), KIND_PROBE);
-        } else if (loginEndpoint != null && MonitoredServiceKey.LOGIN.equals(serviceKey)) {
+        } else if (loginEndpoint != null && (MonitoredServiceKey.LOGIN.equals(serviceKey) || MonitoredServiceKey.API_KEY_CHECK.equals(serviceKey))) {
             return baseTags("login", loginEndpoint, KIND_PROBE);
         } else if (wsEndpoint != null && MonitoredServiceKey.WS.equals(serviceKey)) {
             return baseTags("ws", wsEndpoint, KIND_PROBE);

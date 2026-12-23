@@ -19,6 +19,7 @@ import org.eclipse.paho.client.mqttv3.IMqttToken;
 import org.eclipse.paho.client.mqttv3.MqttAsyncClient;
 import org.eclipse.paho.client.mqttv3.MqttClient;
 import org.eclipse.paho.client.mqttv3.MqttConnectOptions;
+import org.eclipse.paho.client.mqttv3.MqttException;
 import org.eclipse.paho.client.mqttv3.MqttMessage;
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence;
 
@@ -51,6 +52,15 @@ public class MqttUtils {
             throw result.getException();
         }
         return client;
+    }
+
+    // no quiesce: disconnect() first waits up to 30 s for in-flight publishes, which never complete on a dead connection
+    public static void closeForcibly(MqttClient client, int requestTimeoutMs) throws MqttException {
+        try {
+            client.disconnectForcibly(0, requestTimeoutMs);
+        } finally {
+            client.close();
+        }
     }
 
 }

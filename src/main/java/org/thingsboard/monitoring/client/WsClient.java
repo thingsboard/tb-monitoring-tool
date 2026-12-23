@@ -20,8 +20,11 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.RandomUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.java_websocket.client.WebSocketClient;
+import org.java_websocket.exceptions.WebsocketNotConnectedException;
+import org.java_websocket.framing.CloseFrame;
 import org.java_websocket.handshake.ServerHandshake;
 import org.thingsboard.common.util.JacksonUtil;
+import org.thingsboard.monitoring.data.cmd.AuthCmd;
 import org.thingsboard.monitoring.data.cmd.CmdsWrapper;
 import org.thingsboard.monitoring.data.cmd.EntityDataCmd;
 import org.thingsboard.monitoring.data.cmd.EntityDataUpdate;
@@ -34,6 +37,8 @@ import org.thingsboard.server.common.data.query.EntityKeyType;
 import org.thingsboard.server.common.data.query.EntityListFilter;
 
 import javax.net.ssl.SSLParameters;
+import java.io.IOException;
+import java.net.Socket;
 import java.net.URI;
 import java.nio.channels.NotYetConnectedException;
 import java.util.ArrayList;
@@ -58,6 +63,20 @@ public class WsClient extends WebSocketClient implements AutoCloseable {
     private final Lock updateLock = new ReentrantLock();
 
     private final long requestTimeoutMs;
+
+    // set once the socket closes, so a later failure can report why
+    private volatile String closeInfo;
+
+    // BaseMonitoringService falls back to a JWT only on this exception
+    public static class ClosedException extends IllegalStateException {
+        public ClosedException(String message) {
+            super(message);
+        }
+
+        public ClosedException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
 
     public WsClient(URI serverUri, long requestTimeoutMs) {
         super(serverUri);
@@ -90,13 +109,37 @@ public class WsClient extends WebSocketClient implements AutoCloseable {
     }
 
     @Override
-    public void onClose(int i, String s, boolean b) {
-        log.debug("WebSocket client is closed");
+    public void onClose(int code, String reason, boolean remote) {
+        this.closeInfo = "WebSocket closed (code=" + code + ", reason=" + reason + ")";
+        updateLock.lock();
+        try {
+            if (reply != null) {
+                reply.countDown();
+            }
+        } finally {
+            updateLock.unlock();
+        }
+        log.debug("WebSocket client is closed (code={}, reason={}, remote={})", code, reason, remote);
     }
 
     @Override
     public void onError(Exception e) {
+        // after abort(), the background connect attempt failing on its closed socket isn't a new error
+        if (isClosed()) {
+            log.debug("WebSocket client error after close:", e);
+            return;
+        }
         log.error("WebSocket client error:", e);
+    }
+
+    // connectBlocking() leaves a timed-out attempt running in the background, and it can still open a
+    // session later that nothing ever closes - closing the socket stops both connect and handshake
+    public void abort() throws IOException {
+        closeConnection(CloseFrame.NEVER_CONNECTED, "aborted");
+        Socket socket = getSocket();
+        if (socket != null) {
+            socket.close();
+        }
     }
 
     public void registerWaitForUpdates(int count) {
@@ -119,7 +162,13 @@ public class WsClient extends WebSocketClient implements AutoCloseable {
         } finally {
             updateLock.unlock();
         }
-        super.send(text);
+        try {
+            super.send(text);
+        } catch (WebsocketNotConnectedException e) {
+            throw new ClosedException("Failed to send WS message" + closeInfo(), e);
+        } catch (RuntimeException e) {
+            throw new IllegalStateException("Failed to send WS message" + closeInfo(), e);
+        }
     }
 
     public WsClient subscribeForTelemetry(List<UUID> devices, List<String> keys) {
@@ -138,7 +187,16 @@ public class WsClient extends WebSocketClient implements AutoCloseable {
         cmd.setLatestCmd(latestCmd);
 
         CmdsWrapper wrapper = new CmdsWrapper();
-        wrapper.setEntityDataCmds(List.of(cmd));
+        wrapper.setCmds(List.of(cmd));
+
+        send(JacksonUtil.toString(wrapper));
+        return this;
+    }
+
+    // must be the connection's first message - /api/ws has no ?token= query param
+    public WsClient authenticate(AuthCmd authCmd) {
+        CmdsWrapper wrapper = new CmdsWrapper();
+        wrapper.setAuthCmd(authCmd);
         send(JacksonUtil.toString(wrapper));
         return this;
     }
@@ -162,6 +220,9 @@ public class WsClient extends WebSocketClient implements AutoCloseable {
             if (reply.await(requestTimeoutMs, TimeUnit.MILLISECONDS)) {
                 log.trace("Waited for reply");
                 List<JsonNode> lastMsgs = getLastMsgs();
+                if (lastMsgs.isEmpty() && closeInfo != null) {
+                    throw new ClosedException("WS closed before a reply arrived" + closeInfo());
+                }
                 return lastMsgs.isEmpty() ? null : lastMsgs.get(0);
             }
         } catch (InterruptedException e) {
@@ -169,6 +230,10 @@ public class WsClient extends WebSocketClient implements AutoCloseable {
         }
         log.trace("No reply arrived within {} ms", requestTimeoutMs);
         throw new IllegalStateException("No WS reply arrived within " + requestTimeoutMs + " ms");
+    }
+
+    String closeInfo() {
+        return closeInfo == null ? "" : " - " + closeInfo;
     }
 
     private List<JsonNode> getLastMsgs() {
