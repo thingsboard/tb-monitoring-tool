@@ -16,9 +16,6 @@
 package org.thingsboard.monitoring.client;
 
 import lombok.RequiredArgsConstructor;
-import org.apache.http.ssl.SSLContextBuilder;
-import org.apache.http.ssl.SSLContexts;
-import org.apache.http.ssl.TrustStrategy;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.thingsboard.monitoring.data.Latencies;
@@ -48,11 +45,6 @@ public class WsClientFactory {
         stopWatch.start();
         WsClient wsClient = newWsClient(uri);
         try {
-            if (baseUrl.startsWith("wss")) {
-                SSLContextBuilder builder = SSLContexts.custom();
-                builder.loadTrustMaterial(null, (TrustStrategy) (chain, authType) -> true);
-                wsClient.setSocketFactory(builder.build().getSocketFactory());
-            }
             boolean connected = wsClient.connectBlocking(requestTimeoutMs, TimeUnit.MILLISECONDS);
             if (!connected) {
                 // no close info yet: the attempt timed out
