@@ -15,6 +15,7 @@
  */
 package org.thingsboard.monitoring.client;
 
+import org.java_websocket.server.SSLParametersWebSocketServerFactory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -27,11 +28,19 @@ import org.thingsboard.monitoring.metrics.ProbeMetricsRecorder;
 import org.thingsboard.monitoring.service.MonitoringReporter;
 import org.thingsboard.monitoring.util.TbStopWatch;
 
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.TrustManagerFactory;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URI;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.KeyStore;
+import java.security.cert.X509Certificate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -43,6 +52,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.thingsboard.monitoring.util.TestCertificates.selfSignedCert;
 
 // The only place WS "connect" duration is recorded - exercised against a real embedded WS server
 // rather than mocked, since WsClient.connectBlocking() is a real network call this factory owns.
@@ -52,6 +62,7 @@ class WsClientFactoryTest {
     private WsClientFactory factory;
     private MonitoringReporter reporter;
     private ProbeMetricsRecorder probeMetricsRecorder;
+    private SSLContext previousDefaultSslContext;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -68,7 +79,13 @@ class WsClientFactoryTest {
 
     @AfterEach
     void tearDown() throws Exception {
-        server.stop();
+        try {
+            server.stop();
+        } finally {
+            if (previousDefaultSslContext != null) {
+                SSLContext.setDefault(previousDefaultSslContext);
+            }
+        }
     }
 
     @Test
@@ -149,6 +166,32 @@ class WsClientFactoryTest {
     }
 
     @Test
+    void createClient_wss_sendsTokenWhenCertificateIsTrustedAndHostnameMatches() throws Exception {
+        trustOnly(startTlsServer("localhost"));
+
+        try (WsClient client = factory.createClient(AuthCmd.token("test-token"))) {
+            assertClientConnected(client);
+            assertThat(JacksonUtil.fromString(server.awaitMessage(), CmdsWrapper.class).getAuthCmd().getToken())
+                    .isEqualTo("test-token");
+        }
+    }
+
+    @Test
+    void createClient_wss_rejectsUntrustedCertificateBeforeSendingToken() throws Exception {
+        startTlsServer("localhost");
+        trustOnly(selfSignedCert(newEcKeyPair(), "SHA256withECDSA", "other.example.com"));
+
+        assertWssRejected();
+    }
+
+    @Test
+    void createClient_wss_rejectsMismatchedHostnameBeforeSendingToken() throws Exception {
+        trustOnly(startTlsServer("other.example.com"));
+
+        assertWssRejected();
+    }
+
+    @Test
     void createClient_authenticateFails_closesTheClient() throws Exception {
         WsClient client = spy(new WsClient(new URI("ws://localhost:" + server.getPort() + "/api/ws"), 3000));
         doThrow(new WsClient.ClosedException("closed")).when(client).authenticate(any());
@@ -159,6 +202,58 @@ class WsClientFactoryTest {
                 .isInstanceOf(WsClient.ClosedException.class);
 
         verify(client).close();
+    }
+
+    private X509Certificate startTlsServer(String dnsName) throws Exception {
+        KeyPair keyPair = newEcKeyPair();
+        X509Certificate certificate = selfSignedCert(keyPair, "SHA256withECDSA", dnsName);
+        KeyStore keyStore = KeyStore.getInstance("PKCS12");
+        keyStore.load(null, null);
+        char[] password = "changeit".toCharArray();
+        keyStore.setKeyEntry("server", keyPair.getPrivate(), password, new X509Certificate[]{certificate});
+        KeyManagerFactory keyManager = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        keyManager.init(keyStore, password);
+        SSLContext sslContext = SSLContext.getInstance("TLS");
+        sslContext.init(keyManager.getKeyManagers(), null, null);
+
+        server.stop();
+        server = new RecordingWsServer();
+        SSLParameters parameters = sslContext.getDefaultSSLParameters();
+        // Java-WebSocket 1.5.6's test server intermittently stalls during TLS 1.3 handshakes.
+        parameters.setProtocols(new String[]{"TLSv1.2"});
+        server.setWebSocketFactory(new SSLParametersWebSocketServerFactory(sslContext, parameters));
+        server.start();
+        server.awaitStart();
+        ReflectionTestUtils.setField(factory, "baseUrl", "wss://localhost:" + server.getPort());
+        return certificate;
+    }
+
+    private static KeyPair newEcKeyPair() throws Exception {
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("EC");
+        generator.initialize(256);
+        return generator.generateKeyPair();
+    }
+
+    private void trustOnly(X509Certificate certificate) throws Exception {
+        KeyStore trustStore = KeyStore.getInstance("PKCS12");
+        trustStore.load(null, null);
+        trustStore.setCertificateEntry("trusted", certificate);
+        TrustManagerFactory trustManager = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        trustManager.init(trustStore);
+        SSLContext sslContext = SSLContext.getInstance("TLS");
+        sslContext.init(null, trustManager.getTrustManagers(), null);
+        // JVM-wide: safe only because tests run serially; tearDown restores the previous default
+        if (previousDefaultSslContext == null) {
+            previousDefaultSslContext = SSLContext.getDefault();
+        }
+        SSLContext.setDefault(sslContext);
+    }
+
+    private void assertWssRejected() throws Exception {
+        assertThatThrownBy(() -> factory.createClient(AuthCmd.token("test-token")).close())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageStartingWith("Failed to establish WS session - WebSocket closed");
+        assertThat(server.hasReceivedMessages()).isFalse();
     }
 
     private static void assertClientConnected(WsClient client) {
