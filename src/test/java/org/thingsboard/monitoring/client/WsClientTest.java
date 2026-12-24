@@ -139,10 +139,9 @@ class WsClientTest {
         client.subscribeForTelemetry(List.of(UUID.randomUUID()), List.of("temperature"));
 
         assertThatThrownBy(client::waitForReply)
-                .isInstanceOf(WsClient.ClosedException.class)
+                .isInstanceOfSatisfying(WsClient.ClosedException.class, e -> assertThat(e.isInvalidPayload()).isTrue())
                 .hasMessageContaining("code=1007")
-                .hasMessageContaining("bad key")
-                .matches(e -> ((WsClient.ClosedException) e).isInvalidPayload());
+                .hasMessageContaining("bad key");
     }
 
     @Test
@@ -172,9 +171,8 @@ class WsClientTest {
         client.closeBlocking();
 
         assertThatThrownBy(() -> client.send("{}"))
-                .isInstanceOf(WsClient.ClosedException.class)
-                .hasMessageContaining("WebSocket closed (code=1000")
-                .matches(e -> !((WsClient.ClosedException) e).isInvalidPayload());
+                .isInstanceOfSatisfying(WsClient.ClosedException.class, e -> assertThat(e.isInvalidPayload()).isFalse())
+                .hasMessageContaining("WebSocket closed (code=1000");
     }
 
     @Test
