@@ -78,6 +78,7 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
     private List<C> configs;
     private final List<BaseHealthChecker<C, T>> healthCheckers = new LinkedList<>();
     private final List<UUID> devices = new LinkedList<>();
+    private boolean apiKeyWsUnsupported;
 
     @Autowired
     private TbClient tbClient;
@@ -437,34 +438,39 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
 
     private record WsSession(WsClient client, long subscribeLatencyNanos) {}
 
-    // API key mode: authenticate WS with the key itself and, only if the server closes the socket on it
-    // (pre-4.4), retry once with a JWT; if the server also closes on that JWT, it is likely a dead cached
-    // one, so mint a fresh one and try once more
+    // API key mode: authenticate WS with the key itself and, only if the server rejects its payload
+    // (pre-4.4, remembered for later cycles), use a JWT instead; if the server closes on that JWT, it is
+    // likely a dead cached one, so mint a fresh one and try once more
     private WsSession openWsSession(boolean apiKeyMode, String loginJwt) {
         if (!apiKeyMode) {
             return connectAndSubscribe(AuthCmd.token(loginJwt));
         }
-        try {
-            return connectAndSubscribe(tbClient.apiKeyAuthCmd());
-        } catch (ServiceFailureException apiKeyFailure) {
-            if (!(apiKeyFailure.getCause() instanceof WsClient.ClosedException)) {
-                throw apiKeyFailure;
-            }
-            log.debug("WS closed on the API key, retrying with a JWT", apiKeyFailure);
-            ServiceFailureException jwtFailure = null;
-            for (int attempt = 0; attempt < 2; attempt++) {
-                try {
-                    return connectWithJwt();
-                } catch (ServiceFailureException e) {
-                    jwtFailure = e;
-                    if (attempt == 1 || !(e.getCause() instanceof WsClient.ClosedException)) {
-                        break;
-                    }
-                    tbClient.clearImpersonatedJwt();
+        ServiceFailureException apiKeyFailure = null;
+        if (!apiKeyWsUnsupported) {
+            try {
+                return connectAndSubscribe(tbClient.apiKeyAuthCmd());
+            } catch (ServiceFailureException e) {
+                if (!(e.getCause() instanceof WsClient.ClosedException closed) || !closed.isInvalidPayload()) {
+                    throw e;
                 }
+                apiKeyFailure = e;
+                apiKeyWsUnsupported = true;
+                log.info("Server closed the WS on the API key as an invalid payload, authenticating WS with a JWT from now on");
             }
-            throw fallbackFailure(jwtFailure.getServiceKey(), apiKeyFailure, jwtFailure);
         }
+        ServiceFailureException jwtFailure = null;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                return connectWithJwt();
+            } catch (ServiceFailureException e) {
+                jwtFailure = e;
+                if (attempt == 1 || !(e.getCause() instanceof WsClient.ClosedException)) {
+                    break;
+                }
+                tbClient.clearImpersonatedJwt();
+            }
+        }
+        throw apiKeyFailure == null ? jwtFailure : fallbackFailure(jwtFailure.getServiceKey(), apiKeyFailure, jwtFailure);
     }
 
     private WsSession connectWithJwt() {

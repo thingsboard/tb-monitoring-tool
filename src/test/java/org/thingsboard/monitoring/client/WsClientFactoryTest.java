@@ -151,7 +151,7 @@ class WsClientFactoryTest {
     @Test
     void createClient_authenticateFails_closesTheClient() throws Exception {
         WsClient client = spy(new WsClient(new URI("ws://localhost:" + server.getPort() + "/api/ws"), 3000));
-        doThrow(new WsClient.ClosedException("closed")).when(client).authenticate(any());
+        doThrow(new WsClient.ClosedException("closed", 0)).when(client).authenticate(any());
         WsClientFactory spyFactory = spy(factory);
         doReturn(client).when(spyFactory).newWsClient(any());
 

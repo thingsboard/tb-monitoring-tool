@@ -141,7 +141,8 @@ class WsClientTest {
         assertThatThrownBy(client::waitForReply)
                 .isInstanceOf(WsClient.ClosedException.class)
                 .hasMessageContaining("code=1007")
-                .hasMessageContaining("bad key");
+                .hasMessageContaining("bad key")
+                .matches(e -> ((WsClient.ClosedException) e).isInvalidPayload());
     }
 
     @Test
@@ -172,7 +173,8 @@ class WsClientTest {
 
         assertThatThrownBy(() -> client.send("{}"))
                 .isInstanceOf(WsClient.ClosedException.class)
-                .hasMessageContaining("WebSocket closed (code=1000");
+                .hasMessageContaining("WebSocket closed (code=1000")
+                .matches(e -> !((WsClient.ClosedException) e).isInvalidPayload());
     }
 
     @Test
