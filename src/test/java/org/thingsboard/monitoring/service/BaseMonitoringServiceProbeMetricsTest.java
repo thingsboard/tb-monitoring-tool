@@ -15,6 +15,7 @@
  */
 package org.thingsboard.monitoring.service;
 
+import org.java_websocket.framing.CloseFrame;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -129,17 +130,24 @@ public class BaseMonitoringServiceProbeMetricsTest {
         when(wsClient.waitForReply()).thenReturn(null);
     }
 
-    private WsClient givenWsClosedOnReply() throws Exception {
+    private WsClient givenWsClosedOnReply(int closeCode) throws Exception {
         WsClient closing = mock(WsClient.class);
         when(closing.subscribeForTelemetry(any(), any())).thenReturn(closing);
-        when(closing.waitForReply()).thenThrow(new WsClient.ClosedException("WS closed before a reply arrived"));
+        when(closing.waitForReply()).thenThrow(new WsClient.ClosedException("WS closed before a reply arrived", closeCode));
         return closing;
     }
 
     private WsClient givenApiKeyWsAuthRejected() throws Exception {
-        WsClient rejected = givenWsClosedOnReply();
+        WsClient rejected = givenWsClosedOnReply(CloseFrame.NO_UTF8);
         when(wsClientFactory.createClient(AuthCmd.apiKey("my-api-key"))).thenReturn(rejected);
         return rejected;
+    }
+
+    private void givenApiKeyRejectedAndMintedJwtWorks() throws Exception {
+        givenApiKeyMode();
+        givenApiKeyWsAuthRejected();
+        when(tbClient.getImpersonatedJwt()).thenReturn("minted-jwt");
+        when(wsClientFactory.createClient(AuthCmd.token("minted-jwt"))).thenReturn(wsClient);
     }
 
     @Test
@@ -250,10 +258,69 @@ public class BaseMonitoringServiceProbeMetricsTest {
     }
 
     @Test
+    public void apiKeyMode_apiKeyWsClosedWithAnotherCode_doesNotFallBackToJwt() throws Exception {
+        givenApiKeyMode();
+        WsClient closed = givenWsClosedOnReply(CloseFrame.POLICY_VALIDATION);
+        when(wsClientFactory.createClient(AuthCmd.apiKey("my-api-key"))).thenReturn(closed);
+
+        service.runChecks();
+
+        verify(tbClient, never()).getImpersonatedJwt();
+        verify(closed).close();
+        verify(reporter).serviceFailure(eq(MonitoredServiceKey.WS_SUBSCRIBE), any());
+        verify(probeMetricsRecorder).recordProbe(eq(MonitoredServiceKey.WS), eq(false));
+    }
+
+    @Test
+    public void apiKeyMode_afterInvalidPayloadClose_laterCyclesGoStraightToJwt() throws Exception {
+        givenApiKeyRejectedAndMintedJwtWorks();
+
+        service.runChecks();
+        service.runChecks();
+
+        verify(wsClientFactory, times(1)).createClient(AuthCmd.apiKey("my-api-key"));
+        verify(wsClientFactory, times(2)).createClient(AuthCmd.token("minted-jwt"));
+        verify(reporter, never()).serviceFailure(any(), any());
+        verify(probeMetricsRecorder, times(2)).recordProbe(eq(MonitoredServiceKey.WS), eq(true));
+    }
+
+    @Test
+    public void apiKeyMode_afterInvalidPayloadClose_jwtFailureIsReportedWithoutTheApiKeyAttempt() throws Exception {
+        givenApiKeyRejectedAndMintedJwtWorks();
+        service.runChecks();
+        when(wsClient.waitForReply()).thenThrow(new IllegalStateException("no reply"));
+
+        service.runChecks();
+
+        verify(wsClientFactory, times(1)).createClient(AuthCmd.apiKey("my-api-key"));
+        verify(reporter).serviceFailure(eq(MonitoredServiceKey.WS_SUBSCRIBE), argThat(e -> e.getMessage().equals("no reply")));
+    }
+
+    @Test
+    public void apiKeyMode_afterInvalidPayloadClose_cachedJwtClosedByServer_retriesOnceWithAFreshJwt() throws Exception {
+        givenApiKeyMode();
+        givenApiKeyWsAuthRejected();
+        WsClient dead = givenWsClosedOnReply(CloseFrame.NORMAL);
+        when(tbClient.getImpersonatedJwt()).thenReturn("minted-jwt", "dead-jwt", "fresh-jwt");
+        when(wsClientFactory.createClient(AuthCmd.token("minted-jwt"))).thenReturn(wsClient);
+        when(wsClientFactory.createClient(AuthCmd.token("dead-jwt"))).thenReturn(dead);
+        when(wsClientFactory.createClient(AuthCmd.token("fresh-jwt"))).thenReturn(wsClient);
+
+        service.runChecks();
+        service.runChecks();
+
+        verify(wsClientFactory, times(1)).createClient(AuthCmd.apiKey("my-api-key"));
+        verify(tbClient, times(1)).clearImpersonatedJwt();
+        verify(dead).close();
+        verify(reporter, never()).serviceFailure(any(), any());
+        verify(probeMetricsRecorder, times(2)).recordProbe(eq(MonitoredServiceKey.WS), eq(true));
+    }
+
+    @Test
     public void apiKeyMode_freshJwtAlsoClosedByServer_reportsFailureAfterExactlyOneRetry() throws Exception {
         givenApiKeyMode();
         givenApiKeyWsAuthRejected();
-        WsClient closing = givenWsClosedOnReply();
+        WsClient closing = givenWsClosedOnReply(CloseFrame.NORMAL);
         when(tbClient.getImpersonatedJwt()).thenReturn("minted-jwt");
         when(wsClientFactory.createClient(AuthCmd.token("minted-jwt"))).thenReturn(closing);
 
@@ -269,7 +336,7 @@ public class BaseMonitoringServiceProbeMetricsTest {
     public void apiKeyMode_cachedJwtClosedByServer_retriesOnceWithAFreshJwtInTheSameCycle() throws Exception {
         givenApiKeyMode();
         givenApiKeyWsAuthRejected();
-        WsClient dead = givenWsClosedOnReply();
+        WsClient dead = givenWsClosedOnReply(CloseFrame.NORMAL);
         when(tbClient.getImpersonatedJwt()).thenReturn("dead-jwt", "fresh-jwt");
         when(wsClientFactory.createClient(AuthCmd.token("dead-jwt"))).thenReturn(dead);
         when(wsClientFactory.createClient(AuthCmd.token("fresh-jwt"))).thenReturn(wsClient);

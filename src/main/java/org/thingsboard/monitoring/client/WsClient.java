@@ -66,15 +66,25 @@ public class WsClient extends WebSocketClient implements AutoCloseable {
 
     // set once the socket closes, so a later failure can report why
     private volatile String closeInfo;
+    private volatile int closeCode;
 
-    // BaseMonitoringService falls back to a JWT only on this exception
+    // BaseMonitoringService falls back to a JWT only on this exception, and only if isInvalidPayload()
     public static class ClosedException extends IllegalStateException {
-        public ClosedException(String message) {
+        private final int closeCode;
+
+        public ClosedException(String message, int closeCode) {
             super(message);
+            this.closeCode = closeCode;
         }
 
-        public ClosedException(String message, Throwable cause) {
+        public ClosedException(String message, Throwable cause, int closeCode) {
             super(message, cause);
+            this.closeCode = closeCode;
+        }
+
+        // pre-4.4 servers close with this code on an AuthCmd carrying the unknown apiKey field
+        public boolean isInvalidPayload() {
+            return closeCode == CloseFrame.NO_UTF8;
         }
     }
 
@@ -110,6 +120,7 @@ public class WsClient extends WebSocketClient implements AutoCloseable {
 
     @Override
     public void onClose(int code, String reason, boolean remote) {
+        this.closeCode = code;
         this.closeInfo = "WebSocket closed (code=" + code + ", reason=" + reason + ")";
         updateLock.lock();
         try {
@@ -165,7 +176,7 @@ public class WsClient extends WebSocketClient implements AutoCloseable {
         try {
             super.send(text);
         } catch (WebsocketNotConnectedException e) {
-            throw new ClosedException("Failed to send WS message" + closeInfo(), e);
+            throw new ClosedException("Failed to send WS message" + closeInfo(), e, closeCode);
         } catch (RuntimeException e) {
             throw new IllegalStateException("Failed to send WS message" + closeInfo(), e);
         }
@@ -221,7 +232,7 @@ public class WsClient extends WebSocketClient implements AutoCloseable {
                 log.trace("Waited for reply");
                 List<JsonNode> lastMsgs = getLastMsgs();
                 if (lastMsgs.isEmpty() && closeInfo != null) {
-                    throw new ClosedException("WS closed before a reply arrived" + closeInfo());
+                    throw new ClosedException("WS closed before a reply arrived" + closeInfo(), closeCode);
                 }
                 return lastMsgs.isEmpty() ? null : lastMsgs.get(0);
             }
