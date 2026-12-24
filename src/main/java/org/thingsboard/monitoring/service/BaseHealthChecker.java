@@ -87,8 +87,8 @@ public abstract class BaseHealthChecker<C extends MonitoringConfig, T extends Mo
             // a successful end-to-end check implies the transport accepted messages fine too - clear
             // any "(accepted)" failure state left over from an earlier login/WS outage, or it would
             // never recover on its own (checkAccepted() only runs again during the next outage) and
-            // its incident would stay open forever. Mirrors clearAcceptedMetricsFor() on the
-            // metrics side.
+            // its incident would stay open forever. Mirrors the accepted-probe metric removal in
+            // BaseMonitoringService.checkOne().
             reporter.serviceIsOk(acceptedProbeKey());
             success = true;
         } catch (ServiceFailureException e) {
@@ -98,14 +98,10 @@ public abstract class BaseHealthChecker<C extends MonitoringConfig, T extends Mo
         } finally {
             probeMetricsRecorder.recordProbe(info, success);
         }
-
-        associates.values().forEach(healthChecker -> {
-            healthChecker.check(wsClient);
-        });
     }
 
     // the actual probe sequence, factored out of check() so that method is just the alerting/metrics
-    // envelope (try/catch/finally + associates fan-out) around this "how a check actually runs" body.
+    // envelope (try/catch/finally) around this "how a check actually runs" body.
     // Each stage clears its own action-duration gauge on failure before rethrowing, so a partial
     // attempt never leaves a stale duration behind for an action that didn't actually complete.
     private void doCheck(WsClient wsClient) {
@@ -179,7 +175,6 @@ public abstract class BaseHealthChecker<C extends MonitoringConfig, T extends Mo
             reporter.serviceIsOk(acceptedKey);
         }
         probeMetricsRecorder.recordAcceptedProbe(info, success);
-        associates.values().forEach(healthChecker -> healthChecker.checkAccepted());
     }
 
     private void checkWsUpdates(WsClient wsClient, String testValue) {

@@ -19,6 +19,7 @@ import com.sun.net.httpserver.HttpServer;
 import io.micrometer.core.instrument.Clock;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.composite.CompositeMeterRegistry;
+import io.micrometer.core.ipc.http.HttpSender;
 import io.micrometer.core.ipc.http.HttpUrlConnectionSender;
 import io.micrometer.prometheusmetrics.PrometheusConfig;
 import io.micrometer.prometheusmetrics.PrometheusMeterRegistry;
@@ -26,6 +27,10 @@ import io.micrometer.registry.otlp.OtlpConfig;
 import io.micrometer.registry.otlp.OtlpHttpMetricsSender;
 import io.micrometer.registry.otlp.OtlpMeterRegistry;
 import io.micrometer.registry.otlp.OtlpMetricsSender;
+import io.opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest;
+import io.opentelemetry.proto.metrics.v1.Gauge;
+import io.opentelemetry.proto.metrics.v1.Metric;
+import io.opentelemetry.proto.metrics.v1.ScopeMetrics;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -39,6 +44,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -56,13 +62,14 @@ public class ProbeMetricsRegistryConfig {
     private ExecutorService prometheusExecutor;
 
     @Bean
-    public MeterRegistry probeMeterRegistry(ProbeMetricsProperties metricsProperties, MonitoringReporter reporter) throws IOException {
+    public MeterRegistry probeMeterRegistry(ProbeMetricsProperties metricsProperties, MonitoringReporter reporter,
+                                             OtlpSamples samples) throws IOException {
         ProbeMetricsProperties.Otlp otlp = metricsProperties.getOtlp();
         ProbeMetricsProperties.Prometheus prometheus = metricsProperties.getPrometheus();
         CompositeMeterRegistry composite = new CompositeMeterRegistry();
         try {
             if (otlp.isEnabled()) {
-                composite.add(createOtlpRegistry(otlp.getEndpoint(), otlp.getStepMs(), otlp.isAlertingEnabled(), reporter));
+                composite.add(createOtlpRegistry(otlp.getEndpoint(), otlp.getStepMs(), otlp.isAlertingEnabled(), reporter, samples));
                 log.info("Probe metrics: OTLP export enabled, pushing to {}", otlp.getEndpoint());
             }
             if (prometheus.isEnabled()) {
@@ -78,7 +85,8 @@ public class ProbeMetricsRegistryConfig {
         return composite;
     }
 
-    private OtlpMeterRegistry createOtlpRegistry(String endpoint, long stepMs, boolean alertingEnabled, MonitoringReporter reporter) {
+    private OtlpMeterRegistry createOtlpRegistry(String endpoint, long stepMs, boolean alertingEnabled, MonitoringReporter reporter,
+                                                  OtlpSamples samples) {
         OtlpConfig otlpConfig = new OtlpConfig() {
             @Override
             public String get(String key) {
@@ -102,11 +110,47 @@ public class ProbeMetricsRegistryConfig {
                 return attributes;
             }
         };
-        OtlpMetricsSender sender = new OtlpHttpMetricsSender(new HttpUrlConnectionSender());
+        OtlpMetricsSender sender = new OtlpHttpMetricsSender(sampleSender(new HttpUrlConnectionSender(), samples));
         if (alertingEnabled) {
             sender = withAlerting(sender, reporter);
         }
         return OtlpMeterRegistry.builder(otlpConfig).clock(Clock.SYSTEM).metricsSender(sender).build();
+    }
+
+    private static HttpSender sampleSender(HttpSender delegate, OtlpSamples samples) {
+        return request -> {
+            // Micrometer emits one scope per request. Replace its latest-value gauges with actual probe samples.
+            var payload = ExportMetricsServiceRequest.parseFrom(request.getEntity()).toBuilder();
+            ScopeMetrics.Builder scope = payload.getResourceMetricsBuilder(0).getScopeMetricsBuilder(0);
+            List<Metric> otherMetrics = scope.getMetricsList().stream().filter(metric -> !metric.hasGauge()).toList();
+            List<OtlpSamples.Sample> remaining = samples.snapshot();
+            int limit = 1_000;
+            while (true) {
+                var batch = remaining.subList(0, Math.min(remaining.size(), limit));
+                Map<String, Gauge.Builder> gauges = new HashMap<>();
+                for (var sample : batch) {
+                    gauges.computeIfAbsent(sample.name(), k -> Gauge.newBuilder()).addDataPoints(sample.point());
+                }
+                scope.clearMetrics().addAllMetrics(otherMetrics);
+                gauges.forEach((name, gauge) -> scope.addMetrics(Metric.newBuilder().setName(name).setGauge(gauge)));
+
+                var response = delegate.send(new HttpSender.Request(request.getUrl(), payload.build().toByteArray(),
+                        request.getMethod(), request.getRequestHeaders()));
+                if (response.code() == 413 && batch.size() > 1) {
+                    limit = batch.size() / 2;
+                    continue;
+                }
+                if (!response.isSuccessful() || batch.isEmpty()) {
+                    return response;
+                }
+                samples.acknowledge(batch.getLast().point().getTimeUnixNano());
+                if (batch.size() == remaining.size()) {
+                    return response;
+                }
+                remaining = remaining.subList(batch.size(), remaining.size());
+                otherMetrics = List.of(); // non-gauge metrics go out with the first chunk only
+            }
+        };
     }
 
     // alerts on real OTLP push failures via Slack/incident, not as a probe metric - a broken

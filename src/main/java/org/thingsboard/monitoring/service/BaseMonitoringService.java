@@ -16,6 +16,7 @@
 package org.thingsboard.monitoring.service;
 
 import com.google.common.collect.Sets;
+import jakarta.annotation.PreDestroy;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -48,6 +49,7 @@ import java.net.InetAddress;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.UnknownHostException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -62,8 +64,10 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -78,6 +82,7 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
     private List<C> configs;
     private final List<BaseHealthChecker<C, T>> healthCheckers = new LinkedList<>();
     private final List<UUID> devices = new LinkedList<>();
+    private final AtomicReference<WsClient> activeWs = new AtomicReference<>();
 
     @Autowired
     private TbClient tbClient;
@@ -91,11 +96,16 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
     private ProbeMetricsRecorder probeMetricsRecorder;
     @Autowired
     protected ApplicationContext applicationContext;
+    @Autowired
+    private ScheduledExecutorService scheduler;
 
     @Value("${monitoring.edqs.enabled:false}")
     private boolean checkEdqs;
     @Value("${monitoring.calculated_fields.enabled:true}")
     protected boolean checkCalculatedFields;
+    @Value("${monitoring.monitoring_rate_ms}")
+    private int monitoringRateMs;
+    private long cycleStartNanos;
 
     public void init() {
         if (configs == null || configs.isEmpty()) {
@@ -124,13 +134,22 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
         return healthChecker;
     }
 
+    private List<BaseHealthChecker<C, T>> flattenHealthCheckers() {
+        List<BaseHealthChecker<C, T>> flattened = new ArrayList<>();
+        for (BaseHealthChecker<C, T> healthChecker : healthCheckers) {
+            flattened.add(healthChecker);
+            flattened.addAll(healthChecker.getAssociates().values());
+        }
+        return flattened;
+    }
+
     public final void runChecks() {
+        cycleStartNanos = System.nanoTime();
         if (healthCheckers.isEmpty()) {
+            scheduleNextCycle();
             return;
         }
-        // how many healthCheckers completed check() this cycle - so an unexpected failure partway
-        // through the loop below only clears the ones not yet reached, not everyone's fresh data
-        int checkedCount = 0;
+        boolean chainStarted = false;
         try {
             log.info("Starting {}", getName());
             probeMetricsRecorder.startCycle();
@@ -159,6 +178,7 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
                 // leaving last cycle's value stale, then fall back to the WS-independent signal
                 probeMetricsRecorder.removeProbe(MonitoredServiceKey.WS, ProbeMetricsRecorder.Removal.STALE_THIS_CYCLE);
                 fallBackToAcceptedChecks();
+                chainStarted = true;
                 return;
             } finally {
                 probeMetricsRecorder.recordProbe(loginServiceKey, loginSuccess);
@@ -177,6 +197,7 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
                 probeMetricsRecorder.removeActionDuration(MonitoredServiceKey.WS, ProbeMetricsRecorder.ACTION_SUBSCRIBE);
                 probeMetricsRecorder.recordProbe(MonitoredServiceKey.WS, false);
                 fallBackToAcceptedChecks();
+                chainStarted = true;
                 return;
             }
             reporter.serviceIsOk(MonitoredServiceKey.WS_CONNECT);
@@ -185,51 +206,88 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
             reporter.serviceIsOk(MonitoredServiceKey.WS_SUBSCRIBE);
             probeMetricsRecorder.recordProbe(MonitoredServiceKey.WS, true);
 
-            try (WsClient ws = wsSession.client()) {
-                for (BaseHealthChecker<C, T> healthChecker : healthCheckers) {
-                    check(healthChecker, ws);
-                    checkedCount++;
-                }
-            }
+            WsClient ws = wsSession.client();
+            activeWs.set(ws);
 
-            if (checkEdqs) {
-                try {
-                    stopWatch.start();
-                    checkEdqs();
-                    reporter.reportLatency(Latencies.EDQS_QUERY, stopWatch.getTime());
-                    reporter.serviceIsOk(MonitoredServiceKey.EDQS);
-                } catch (ServiceFailureException e) {
-                    reporter.serviceFailure(e.getServiceKey(), e);
-                    return;
-                } catch (Exception e) {
-                    reporter.serviceFailure(MonitoredServiceKey.EDQS, e);
-                    return;
-                }
+            try {
+                reporter.reportLatencies();
+                scheduleProbe(flattenHealthCheckers(), 0, ws);
+                chainStarted = true;
+            } catch (Throwable t) {
+                // finishCycle() closes ws, and is never reached if the chain did not start
+                closeQuietly(ws);
+                throw t;
             }
-
-            reporter.reportLatencies();
-            reporter.serviceIsOk(MonitoredServiceKey.GENERAL);
-            log.debug("Finished {}", getName());
-        } catch (ServiceFailureException e) {
-            reporter.serviceFailure(e.getServiceKey(), e);
-            // clear only the healthCheckers this cycle didn't get to - the ones before checkedCount
-            // already have fresh data this cycle and must not be wiped
-            clearUncheckedProbeMetrics(checkedCount);
-            clearUncheckedAcceptedMetrics(checkedCount);
         } catch (Throwable error) {
-            clearUncheckedProbeMetrics(checkedCount);
-            clearUncheckedAcceptedMetrics(checkedCount);
             try {
                 reporter.serviceFailure(MonitoredServiceKey.GENERAL, error);
             } catch (Throwable reportError) {
                 log.error("Error occurred during service failure reporting", reportError);
             }
+        } finally {
+            if (!chainStarted) {
+                scheduleNextCycle();
+            }
         }
     }
 
-    private void check(BaseHealthChecker<C, T> healthChecker, WsClient wsClient) throws Exception {
-        healthChecker.check(wsClient);
-        clearAcceptedMetricsFor(healthChecker);
+    private void scheduleProbe(List<BaseHealthChecker<C, T>> flattened, int index, WsClient ws) {
+        BaseHealthChecker<C, T> checker = flattened.get(index);
+        long slotMs = (long) monitoringRateMs * index / flattened.size();
+        scheduler.schedule(() -> {
+            try {
+                if (ws == null) {
+                    checker.checkAccepted();
+                } else if (isLive(checker)) {
+                    // An earlier slot's DNS reconciliation may have retired this entry.
+                    checkOne(checker, ws);
+                }
+            } catch (Throwable t) {
+                log.warn("[{}] Probe failed for {}", getName(), checker.getCachedInfo(), t);
+            } finally {
+                scheduleNextProbeOrFinish(flattened, index + 1, ws);
+            }
+        }, delayUntil(slotMs), TimeUnit.MILLISECONDS);
+    }
+
+    // schedule() can throw (e.g. rejected at shutdown); unguarded, that would silently stop the chain
+    private void scheduleNextProbeOrFinish(List<BaseHealthChecker<C, T>> flattened, int index, WsClient ws) {
+        if (index == flattened.size()) {
+            finishCycle(ws);
+            return;
+        }
+        try {
+            scheduleProbe(flattened, index, ws);
+        } catch (Throwable t) {
+            log.error("[{}] Failed to schedule the next step of the probe chain - closing early and retrying next cycle", getName(), t);
+            closeQuietly(ws);
+            scheduleNextCycle();
+        }
+    }
+
+    @PreDestroy
+    private void closeActiveWs() {
+        closeQuietly(activeWs.get());
+    }
+
+    private void closeQuietly(WsClient ws) {
+        if (ws == null || !activeWs.compareAndSet(ws, null)) {
+            return;
+        }
+        try {
+            ws.close();
+        } catch (Exception e) {
+            log.warn("Failed to close WS client for {}", getName(), e);
+        }
+    }
+
+    private boolean isLive(BaseHealthChecker<C, T> healthChecker) {
+        return flattenHealthCheckers().contains(healthChecker);
+    }
+
+    private void checkOne(BaseHealthChecker<C, T> healthChecker, WsClient ws) throws Exception {
+        healthChecker.check(ws);
+        probeMetricsRecorder.removeAcceptedProbe(healthChecker.getCachedInfo(), ProbeMetricsRecorder.Removal.STALE_THIS_CYCLE);
 
         T target = healthChecker.getTarget();
         if (target.isCheckDomainIps()) {
@@ -248,6 +306,50 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
                 log.warn("Failed to reconcile associate IPs for {}", target.getBaseUrl(), e);
             }
         }
+    }
+
+    private void finishCycle(WsClient ws) {
+        try {
+            if (ws == null) {
+                return;
+            }
+            if (checkEdqs) {
+                try {
+                    stopWatch.start();
+                    checkEdqs();
+                    reporter.reportLatency(Latencies.EDQS_QUERY, stopWatch.getTime());
+                    reporter.serviceIsOk(MonitoredServiceKey.EDQS);
+                } catch (ServiceFailureException e) {
+                    reporter.serviceFailure(e.getServiceKey(), e);
+                    return;
+                } catch (Exception e) {
+                    reporter.serviceFailure(MonitoredServiceKey.EDQS, e);
+                    return;
+                }
+            }
+            reporter.reportLatencies();
+            reporter.serviceIsOk(MonitoredServiceKey.GENERAL);
+            log.debug("Finished {}", getName());
+        } catch (Throwable t) {
+            log.error("[{}] Failed to finish monitoring cycle", getName(), t);
+        } finally {
+            closeQuietly(ws);
+            scheduleNextCycle();
+        }
+    }
+
+    // terminal step of every cycle: recurrence is ours, so a throw here must not silently stop monitoring
+    private void scheduleNextCycle() {
+        try {
+            scheduler.schedule(this::runChecks, delayUntil(monitoringRateMs), TimeUnit.MILLISECONDS);
+        } catch (Throwable t) {
+            log.error("[{}] Failed to schedule the next monitoring cycle - monitoring has stopped and needs a restart", getName(), t);
+        }
+    }
+
+    private long delayUntil(long offsetMs) {
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cycleStartNanos);
+        return Math.max(0, offsetMs - elapsedMs);
     }
 
     private record ReconciliationFailureKey(Object delegate) implements ShortNameProvider {
@@ -276,19 +378,29 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
                 changed = true;
             }
         }
+        Exception cleanupFailure = null;
         for (String url : prevAssociatedUrls) {
             if (!associatedUrls.contains(url)) {
-                BaseHealthChecker<C, T> retiredAssociate = associates.get(url);
-                // remove the metric before stopHealthChecker(), which can throw and skip everything after it
+                BaseHealthChecker<C, T> retiredAssociate = associates.remove(url);
                 probeMetricsRecorder.removeProbe(retiredAssociate.getCachedInfo(), ProbeMetricsRecorder.Removal.PERMANENT);
                 probeMetricsRecorder.removeAcceptedProbe(retiredAssociate.getCachedInfo(), ProbeMetricsRecorder.Removal.PERMANENT);
-                stopHealthChecker(retiredAssociate);
-                associates.remove(url);
+                try {
+                    stopHealthChecker(retiredAssociate);
+                } catch (Exception e) {
+                    if (cleanupFailure == null) {
+                        cleanupFailure = e;
+                    } else if (cleanupFailure != e) {
+                        cleanupFailure.addSuppressed(e);
+                    }
+                }
                 changed = true;
             }
         }
         if (changed) {
             log.info("Updated IPs for {}: {} (old list: {})", target.getBaseUrl(), associatedUrls, prevAssociatedUrls);
+        }
+        if (cleanupFailure != null) {
+            throw cleanupFailure;
         }
     }
 
@@ -396,36 +508,15 @@ public abstract class BaseMonitoringService<C extends MonitoringConfig<T>, T ext
     // takes over instead (covers both transport and integration health checkers - this method runs
     // for either subclass, not just TransportsMonitoringService)
     private void fallBackToAcceptedChecks() {
-        clearUncheckedProbeMetrics(0);
-        checkAllAccepted();
-    }
-
-    private void clearUncheckedProbeMetrics(int fromIndex) {
-        healthCheckers.subList(fromIndex, healthCheckers.size()).forEach(this::clearProbeMetricsFor);
-    }
-
-    private void clearProbeMetricsFor(BaseHealthChecker<C, T> healthChecker) {
-        probeMetricsRecorder.removeProbe(healthChecker.getCachedInfo(), ProbeMetricsRecorder.Removal.STALE_THIS_CYCLE);
-        healthChecker.getAssociates().values().forEach(this::clearProbeMetricsFor);
-    }
-
-    private void clearUncheckedAcceptedMetrics(int fromIndex) {
-        healthCheckers.subList(fromIndex, healthCheckers.size()).forEach(this::clearAcceptedMetricsFor);
-    }
-
-    private void clearAcceptedMetricsFor(BaseHealthChecker<C, T> healthChecker) {
-        probeMetricsRecorder.removeAcceptedProbe(healthChecker.getCachedInfo(), ProbeMetricsRecorder.Removal.STALE_THIS_CYCLE);
-        healthChecker.getAssociates().values().forEach(this::clearAcceptedMetricsFor);
-    }
-
-    // always runs regardless of OTLP/Prometheus export; deliberately serial (see freshThisCycle)
-    private void checkAllAccepted() {
-        healthCheckers.forEach(healthChecker -> healthChecker.checkAccepted());
+        List<BaseHealthChecker<C, T>> flattened = flattenHealthCheckers();
+        flattened.forEach(healthChecker ->
+                probeMetricsRecorder.removeProbe(healthChecker.getCachedInfo(), ProbeMetricsRecorder.Removal.STALE_THIS_CYCLE));
+        scheduleProbe(flattened, 0, null);
     }
 
     private void stopHealthChecker(BaseHealthChecker<C, T> healthChecker) throws Exception {
-        healthChecker.destroyClient();
         devices.remove(healthChecker.getTarget().getDeviceId());
+        healthChecker.destroyClient();
         log.info("Stopped {} for {}", healthChecker.getClass().getSimpleName(), healthChecker.getTarget().getBaseUrl());
     }
 

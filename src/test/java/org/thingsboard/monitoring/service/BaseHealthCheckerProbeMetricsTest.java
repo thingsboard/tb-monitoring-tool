@@ -39,7 +39,6 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -274,18 +273,16 @@ public class BaseHealthCheckerProbeMetricsTest {
     }
 
     @Test
-    public void checkAccepted_alsoChecksAssociates() {
-        StubHealthChecker associate = new StubHealthChecker(new StubConfig(), new StubTarget());
-        ReflectionTestUtils.setField(associate, "reporter", reporter);
-        ReflectionTestUtils.setField(associate, "probeMetricsRecorder", probeMetricsRecorder);
-        ReflectionTestUtils.invokeMethod(associate, "init");
+    public void checksLeaveAssociatesToTheScheduler() {
+        StubHealthChecker associate = mock(StubHealthChecker.class);
         checker.getAssociates().put("associate-url", associate);
+        when(wsClient.getLatest(any())).thenAnswer(invocation ->
+                Map.of(BaseHealthChecker.TEST_TELEMETRY_KEY, StubHealthChecker.LAST_TEST_VALUE.get()));
 
+        checker.check(wsClient);
         checker.checkAccepted();
 
-        verify(probeMetricsRecorder, times(2)).recordAcceptedProbe(eq(INFO), eq(true));
-        // checker and its associate each report serviceIsOk under their own "(accepted)" key
-        verify(reporter, times(2)).serviceIsOk(any());
+        verifyNoInteractions(associate);
     }
 
     private static class StubConfig implements MonitoringConfig<StubTarget> {

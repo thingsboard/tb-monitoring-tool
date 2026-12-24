@@ -24,7 +24,6 @@ import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.context.event.ContextClosedEvent;
 import org.springframework.scheduling.annotation.EnableScheduling;
-import org.thingsboard.common.util.ThingsBoardExecutors;
 import org.thingsboard.monitoring.data.notification.InfoNotification;
 import org.thingsboard.monitoring.notification.NotificationService;
 import org.thingsboard.monitoring.service.BaseMonitoringService;
@@ -52,7 +51,7 @@ public class ThingsboardMonitoringApplication {
     @Value("${monitoring.monitoring_rate_ms}")
     private int monitoringRateMs;
 
-    private final ScheduledExecutorService scheduler = ThingsBoardExecutors.newSingleThreadScheduledExecutor("monitoring");
+    private final ScheduledExecutorService scheduler;
 
     public static void main(String[] args) {
         // sun.net.httpserver.ServerConfig reads these once, on the JVM's first HttpServer use (the
@@ -69,6 +68,9 @@ public class ThingsboardMonitoringApplication {
 
     @EventListener(ApplicationReadyEvent.class)
     public void startMonitoring() {
+        if (monitoringRateMs <= 0) {
+            throw new IllegalStateException("monitoring.monitoring_rate_ms must be greater than 0");
+        }
         entityService.checkEntities();
         log.info("Starting monitoring for {}", publicSharingService.isPe() ? "PE" : "CE");
         monitoringServices.forEach(BaseMonitoringService::init);
@@ -76,8 +78,8 @@ public class ThingsboardMonitoringApplication {
         for (int i = 0; i < monitoringServices.size(); i++) {
             int initialDelay = (monitoringRateMs / monitoringServices.size()) * i;
             BaseMonitoringService<?, ?> service = monitoringServices.get(i);
-            log.info("Scheduling initialDelay {}, fixedDelay {} for monitoring '{}' ", initialDelay, monitoringRateMs, service.getClass().getSimpleName());
-            scheduler.scheduleWithFixedDelay(service::runChecks, initialDelay, monitoringRateMs, TimeUnit.MILLISECONDS);
+            log.info("Scheduling initial delay {} for monitoring '{}' ", initialDelay, service.getClass().getSimpleName());
+            scheduler.schedule(service::runChecks, initialDelay, TimeUnit.MILLISECONDS);
         }
 
         String publicDashboardUrl = entityService.getDashboardPublicLink();
@@ -99,7 +101,8 @@ public class ThingsboardMonitoringApplication {
 
     @PreDestroy
     public void shutdownScheduler() {
-        scheduler.shutdown();
+        // shutdownNow(), not shutdown(): a pending cycle (up to monitoring_rate_ms out) must not fire mid-teardown
+        scheduler.shutdownNow();
     }
 
 }

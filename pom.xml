@@ -182,6 +182,12 @@
             <version>${protobuf.version}</version>
         </dependency>
         <dependency>
+            <!-- compile scope for OTLP probe samples; pinned to the version micrometer-registry-otlp already resolves -->
+            <groupId>io.opentelemetry.proto</groupId>
+            <artifactId>opentelemetry-proto</artifactId>
+            <version>1.5.0-alpha</version>
+        </dependency>
+        <dependency>
             <groupId>org.projectlombok</groupId>
             <artifactId>lombok</artifactId>
             <scope>provided</scope>

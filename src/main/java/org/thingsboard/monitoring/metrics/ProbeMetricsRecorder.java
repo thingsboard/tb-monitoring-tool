@@ -51,6 +51,8 @@ public class ProbeMetricsRecorder {
     public static final String ACTION_SUBSCRIBE = "subscribe";
 
     private final MeterRegistry meterRegistry;
+    private final OtlpSamples samples;
+    private final boolean otlpEnabled;
     private final boolean enabled;
     private final String domain;
     private final String label;
@@ -72,18 +74,21 @@ public class ProbeMetricsRecorder {
     private final Set<ProbeKey> warnedUnresolvable = ConcurrentHashMap.newKeySet();
     // action gauges recorded per probe, so removeProbe can clean them up without knowing them upfront
     private final Map<Tags, Set<String>> actionsByBaseTags = new ConcurrentHashMap<>();
-    // tags with fresh data this cycle - protects a colliding sibling from wiping a just-recorded gauge;
-    // relies on runChecks() cycles never overlapping (single-threaded executor)
+    // tags with fresh data this cycle - protects a colliding sibling from wiping a just-recorded gauge.
+    // Best-effort: services' cycles can interleave and a later startCycle() can clear an in-flight cycle's marks (only matters for the already-warned label collision).
     private final Set<Tags> freshThisCycle = ConcurrentHashMap.newKeySet();
 
     public ProbeMetricsRecorder(MeterRegistry meterRegistry,
+                                 OtlpSamples samples,
                                  ProbeMetricsProperties metricsProperties,
                                  @Value("${monitoring.domain}") String domain,
                                  @Value("${monitoring.rest.base_url}") String restBaseUrl,
                                  @Value("${monitoring.ws.base_url}") String wsBaseUrl,
                                  @Value("${monitoring.label:}") String label) {
         this.meterRegistry = meterRegistry;
-        this.enabled = metricsProperties.getOtlp().isEnabled() || metricsProperties.getPrometheus().isEnabled();
+        this.samples = samples;
+        this.otlpEnabled = metricsProperties.getOtlp().isEnabled();
+        this.enabled = otlpEnabled || metricsProperties.getPrometheus().isEnabled();
         this.domain = domain;
         this.label = label;
         this.loginEndpoint = this.enabled ? ProbeLabelResolver.resolveLoginEndpoint(restBaseUrl) : null;
@@ -313,6 +318,9 @@ public class ProbeMetricsRecorder {
                     .register(meterRegistry);
             return new RegisteredGauge(gauge, ref);
         }).value().set(value);
+        if (otlpEnabled) {
+            samples.record(metricName, tags, value);
+        }
     }
 
     private void removeGauge(String metricName, Tags tags) {
