@@ -15,13 +15,6 @@
  */
 package org.thingsboard.monitoring.service.transport.impl;
 
-import org.bouncycastle.asn1.x500.X500Name;
-import org.bouncycastle.asn1.x509.Extension;
-import org.bouncycastle.asn1.x509.GeneralName;
-import org.bouncycastle.asn1.x509.GeneralNames;
-import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
-import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
-import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 import org.eclipse.californium.core.CoapClient;
 import org.eclipse.californium.core.CoapResource;
 import org.eclipse.californium.core.CoapServer;
@@ -50,7 +43,6 @@ import org.thingsboard.server.common.data.security.DeviceCredentials;
 
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.math.BigInteger;
 import java.net.DatagramSocket;
 import java.net.InetSocketAddress;
 import java.nio.file.Path;
@@ -59,12 +51,10 @@ import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
 import java.security.cert.X509Certificate;
-import java.time.Duration;
-import java.time.Instant;
-import java.util.Date;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.thingsboard.monitoring.util.TestCertificates.selfSignedCert;
 
 public class CoapTransportHealthCheckerTest {
 
@@ -247,16 +237,6 @@ public class CoapTransportHealthCheckerTest {
                 exchange.respond(CoAP.ResponseCode.CREATED);
             }
         })));
-    }
-
-    private static X509Certificate selfSignedCert(KeyPair keyPair, String signatureAlgorithm, String dnsName) throws Exception {
-        X500Name name = new X500Name("CN=" + dnsName);
-        Instant now = Instant.now();
-        return new JcaX509CertificateConverter().getCertificate(
-                new JcaX509v3CertificateBuilder(name, BigInteger.ONE, Date.from(now.minus(Duration.ofDays(1))),
-                        Date.from(now.plus(Duration.ofDays(1))), name, keyPair.getPublic())
-                        .addExtension(Extension.subjectAlternativeName, false, new GeneralNames(new GeneralName(GeneralName.dNSName, dnsName)))
-                        .build(new JcaContentSignerBuilder(signatureAlgorithm).build(keyPair.getPrivate())));
     }
 
     private int serverPort() {

@@ -65,19 +65,22 @@ class WsClientFactoryTest {
     private SSLContext previousDefaultSslContext;
 
     @BeforeEach
-    void setUp() {
+    void setUp() throws Exception {
+        server = new RecordingWsServer();
+        server.start();
+        server.awaitStart();
+
         reporter = mock(MonitoringReporter.class);
         probeMetricsRecorder = mock(ProbeMetricsRecorder.class);
         factory = new WsClientFactory(reporter, probeMetricsRecorder, new TbStopWatch());
+        ReflectionTestUtils.setField(factory, "baseUrl", "ws://localhost:" + server.getPort());
         ReflectionTestUtils.setField(factory, "requestTimeoutMs", 3000);
     }
 
     @AfterEach
     void tearDown() throws Exception {
         try {
-            if (server != null) {
-                server.stop();
-            }
+            server.stop();
         } finally {
             if (previousDefaultSslContext != null) {
                 SSLContext.setDefault(previousDefaultSslContext);
@@ -87,7 +90,6 @@ class WsClientFactoryTest {
 
     @Test
     void createClient_recordsConnectStageDuration() throws Exception {
-        startServer();
         try (WsClient client = factory.createClient(AuthCmd.token("test-token"))) {
             assertClientConnected(client);
         }
@@ -97,7 +99,6 @@ class WsClientFactoryTest {
 
     @Test
     void createClient_reportsConnectLatency() throws Exception {
-        startServer();
         try (WsClient client = factory.createClient(AuthCmd.token("test-token"))) {
             assertClientConnected(client);
         }
@@ -125,7 +126,6 @@ class WsClientFactoryTest {
 
     @Test
     void createClient_sendsAuthCmdAsFirstMessage() throws Exception {
-        startServer();
         try (WsClient client = factory.createClient(AuthCmd.apiKey("my-api-key"))) {
             String first = server.awaitMessage();
 
@@ -154,7 +154,6 @@ class WsClientFactoryTest {
 
     @Test
     void createClient_connectFails_closesTheClient() throws Exception {
-        startServer();
         WsClient client = spy(new WsClient(new URI("ws://localhost:" + server.getPort() + "/api/ws"), 3000));
         doReturn(false).when(client).connectBlocking(anyLong(), any());
         WsClientFactory spyFactory = spy(factory);
@@ -194,7 +193,6 @@ class WsClientFactoryTest {
 
     @Test
     void createClient_authenticateFails_closesTheClient() throws Exception {
-        startServer();
         WsClient client = spy(new WsClient(new URI("ws://localhost:" + server.getPort() + "/api/ws"), 3000));
         doThrow(new WsClient.ClosedException("closed")).when(client).authenticate(any());
         WsClientFactory spyFactory = spy(factory);
@@ -204,11 +202,6 @@ class WsClientFactoryTest {
                 .isInstanceOf(WsClient.ClosedException.class);
 
         verify(client).close();
-    }
-
-    private void startServer() throws InterruptedException {
-        server = new RecordingWsServer();
-        bindAndStart("ws");
     }
 
     private X509Certificate startTlsServer(String dnsName) throws Exception {
@@ -223,19 +216,16 @@ class WsClientFactoryTest {
         SSLContext sslContext = SSLContext.getInstance("TLS");
         sslContext.init(keyManager.getKeyManagers(), null, null);
 
+        server.stop();
         server = new RecordingWsServer();
         SSLParameters parameters = sslContext.getDefaultSSLParameters();
         // Java-WebSocket 1.5.6's test server intermittently stalls during TLS 1.3 handshakes.
         parameters.setProtocols(new String[]{"TLSv1.2"});
         server.setWebSocketFactory(new SSLParametersWebSocketServerFactory(sslContext, parameters));
-        bindAndStart("wss");
-        return certificate;
-    }
-
-    private void bindAndStart(String scheme) throws InterruptedException {
         server.start();
         server.awaitStart();
-        ReflectionTestUtils.setField(factory, "baseUrl", scheme + "://localhost:" + server.getPort());
+        ReflectionTestUtils.setField(factory, "baseUrl", "wss://localhost:" + server.getPort());
+        return certificate;
     }
 
     private static KeyPair newEcKeyPair() throws Exception {
@@ -253,7 +243,9 @@ class WsClientFactoryTest {
         SSLContext sslContext = SSLContext.getInstance("TLS");
         sslContext.init(null, trustManager.getTrustManagers(), null);
         // JVM-wide: safe only because tests run serially; tearDown restores the previous default
-        previousDefaultSslContext = SSLContext.getDefault();
+        if (previousDefaultSslContext == null) {
+            previousDefaultSslContext = SSLContext.getDefault();
+        }
         SSLContext.setDefault(sslContext);
     }
 
