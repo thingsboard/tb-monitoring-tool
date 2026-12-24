@@ -148,7 +148,7 @@ public class ProbeMetricsRegistryConfig {
                     return response;
                 }
                 remaining = remaining.subList(batch.size(), remaining.size());
-                otherMetrics = List.of();
+                otherMetrics = List.of(); // non-gauge metrics go out with the first chunk only
             }
         };
     }
