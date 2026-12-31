@@ -118,6 +118,14 @@ public class MonitoringReporter {
         }
     }
 
+    // For a key whose recovery is implied rather than measured: unlike serviceIsOk(), says nothing unless a failure is outstanding.
+    public void clearIfFailing(Object serviceKey) {
+        AtomicInteger failuresCounter = failuresCounters.get(serviceKey);
+        if (failuresCounter != null && failuresCounter.get() > 0) {
+            serviceIsOk(serviceKey);
+        }
+    }
+
     public void serviceIsOk(Object serviceKey) {
         ServiceRecoveryNotification notification = new ServiceRecoveryNotification(serviceKey);
         log.info(notification.getText());
