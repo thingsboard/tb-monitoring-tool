@@ -270,7 +270,7 @@ public class BaseHealthCheckerProbeMetricsTest {
 
         checker.check(wsClient);
 
-        verify(reporter).serviceIsOk(argThat(key -> key.toString().equals(INFO + " (accepted)")));
+        verify(reporter).clearIfFailing(argThat(key -> key.toString().equals(INFO + " (accepted)")));
     }
 
     @Test

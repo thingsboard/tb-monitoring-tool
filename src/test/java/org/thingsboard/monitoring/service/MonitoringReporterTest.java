@@ -65,4 +65,23 @@ class MonitoringReporterTest {
                 .containsExactly(true, false, true);
     }
 
+    @Test
+    void clearIfFailingSaysNothingWhenNothingFailed() {
+        reporter.clearIfFailing("CoAP (accepted)");
+
+        assertThat(logAppender.list).isEmpty();
+    }
+
+    @Test
+    void clearIfFailingReportsTheRecoveryOnceAfterAFailure() {
+        reporter.serviceFailure("CoAP (accepted)", new IllegalStateException("boom"));
+        logAppender.list.clear();
+
+        reporter.clearIfFailing("CoAP (accepted)");
+        reporter.clearIfFailing("CoAP (accepted)");
+
+        assertThat(logAppender.list).hasSize(1);
+        assertThat(logAppender.list.get(0).getFormattedMessage()).endsWith("is OK");
+    }
+
 }
